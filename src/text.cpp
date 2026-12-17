@@ -91,7 +91,8 @@ std::vector<std::int32_t> RenderChat(const Tokenizer &tok, const ext::ChatReques
     }
     block(kTools, json::Dump(list), kToolsEnd);
   }
-  // The model always may think; it knows three efforts, and a request without reasoning gets the lowest.
+  // The model always may think; it knows three efforts. A request that turns reasoning off gets the lowest (low); one that
+  // says nothing gets the model card's default (high).
   const auto &r = request.reasoning; const char *effort = "high";
   if (r.enabled == false) effort = "low";
   else if (r.effort) switch (*r.effort) { case ReasoningEffort::kMinimal: case ReasoningEffort::kLow: effort = "low"; break; case ReasoningEffort::kXHigh: case ReasoningEffort::kMax: effort = "max"; break; default: break; }
