@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.113",
+  "entry": "nemochonk_register",
+  "registration_target": "gufo_nemochonk",
+  "depends": [],
+  "platforms": ["linux"],
+  "providers": [
+    {
+      "id": "nemochonk",
+      "capability": "text_generation",
+      "keys": ["safetensors:nemochonk"],
+      "model_ids": ["NemoChonk-Nano-95B-A7B"],
+      "target": "gufo_nemochonk_text",
+      "entry": "nemochonk_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_nemochonk": {"requires": []},
+    "gufo_nemochonk_text": {"requires": ["hip"]}
+  },
+  "licenses": ["LICENSE", "third_party/inkling2/LICENSE", "third_party/mimo_v26/LICENSE"]
+}
