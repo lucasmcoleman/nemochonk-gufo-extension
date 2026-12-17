@@ -274,25 +274,29 @@ KERNEL(256) k_mqa_pick(const float *scores, int stride, int p0, int *idx, int *c
   for (int j = first; j < last; j++) { const u32 u = key(j); if (u > prefix) o[g++ + min(e, need)] = j; else if (u == prefix) { if (e < need) o[g + e] = j; e++; } }
   if (tid == 0) count[t] = SEL;
 }
-// One token per block. A lane scores 8 keys for the 16 heads; their softmax goes through `probs`; a wave then sums the values of 2 heads.
+// One token per block. A lane scores 4 keys at a time for the 16 heads into `probs`, which then become the softmax's unnormalized
+// terms; a wave then sums the values of 2 heads.
 KERNEL(256) k_mqa_attend(const float *P, const u16 *kv, const int *idx, const int *count, int p0, float *probs, float *out) {
   __shared__ float q[QH * HD], red[8 * QH]; const i64 t = blockIdx.x; const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = count ? count[t] : p0 + t + 1;
   const int *list = idx ? idx + t * SEL : nullptr; float *pr = probs + t * SEL * QH; const float *qs = P + t * PN;
   UNROLL for (int i = tid * 4; i < QH * HD; i += 1024) *(f4 *)(q + i) = *(const f4 *)(qs + i);
   __syncthreads();
-  const auto row = [&](int j) { return (i64)(list ? list[j] : j) * 2 * HD; };
-  float s[8][QH]; const u16 *k[8]; UNROLL for (int i = 0; i < 8; i++) { k[i] = kv + (tid * 8 + i < n ? row(tid * 8 + i) : 0); UNROLL for (int h = 0; h < QH; h++) s[i][h] = 0.f; }
-  if (tid * 8 < n) for (int c = 0; c < HD; c += 8) {
-    f4 a[8][2]; UNROLL for (int i = 0; i < 8; i++) { const uint4 v = *(const uint4 *)(k[i] + c); UNROLL for (int j = 0; j < 2; j++) { const u32 x = ((const u32 *)&v)[2 * j], y = ((const u32 *)&v)[2 * j + 1]; a[i][j] = f4{f_of(x << 16), f_of(x & 0xffff0000u), f_of(y << 16), f_of(y & 0xffff0000u)}; } }
-    UNROLL for (int h = 0; h < QH; h++) UNROLL for (int j = 0; j < 2; j++) { const f4 b = *(const f4 *)(q + h * HD + c + 4 * j); UNROLL for (int i = 0; i < 8; i++) { s[i][h] += a[i][j].x * b.x; s[i][h] += a[i][j].y * b.y; s[i][h] += a[i][j].z * b.z; s[i][h] += a[i][j].w * b.w; } }
+  const auto row = [&](int j) { return (i64)(list ? list[j] : j) * 2 * HD; }; const auto reduce = [&](float *v, auto op) { UNROLL for (int h = 0; h < QH; h++) { float m = v[h]; UNROLL for (int o = 16; o > 0; o >>= 1) m = op(m, __shfl_xor(m, o)); if (lane == 0) red[wave * QH + h] = m; } __syncthreads(); UNROLL for (int h = 0; h < QH; h++) { v[h] = red[h]; UNROLL for (int w = 1; w < 8; w++) v[h] = op(v[h], red[w * QH + h]); } __syncthreads(); };
+  float top[QH]; UNROLL for (int h = 0; h < QH; h++) top[h] = -INFINITY;
+  for (int j0 = tid * 4; j0 < n; j0 += 1024) {
+    float s[4][QH]; const u16 *k[4]; UNROLL for (int i = 0; i < 4; i++) { k[i] = kv + (j0 + i < n ? row(j0 + i) : 0); UNROLL for (int h = 0; h < QH; h++) s[i][h] = 0.f; }
+    for (int c = 0; c < HD; c += 8) {
+      f4 a[4][2]; UNROLL for (int i = 0; i < 4; i++) UNROLL for (int j = 0; j < 2; j++) a[i][j] = bf4(k[i] + c + 4 * j);
+      UNROLL for (int h = 0; h < QH; h++) UNROLL for (int j = 0; j < 2; j++) { const f4 b = *(const f4 *)(q + h * HD + c + 4 * j); UNROLL for (int i = 0; i < 4; i++) { s[i][h] += a[i][j].x * b.x; s[i][h] += a[i][j].y * b.y; s[i][h] += a[i][j].z * b.z; s[i][h] += a[i][j].w * b.w; } }
+    }
+    UNROLL for (int i = 0; i < 4; i++) if (j0 + i < n) UNROLL for (int h = 0; h < QH; h += 4) { const f4 v = f4{s[i][h], s[i][h + 1], s[i][h + 2], s[i][h + 3]} * .0625f; *(f4 *)(pr + (j0 + i) * QH + h) = v; UNROLL for (int l = 0; l < 4; l++) top[h + l] = fmaxf(top[h + l], v[l]); }   // 256^-0.5
   }
-  UNROLL for (int h = 0; h < QH; h++) { float m = -INFINITY; UNROLL for (int i = 0; i < 8; i++) { s[i][h] = tid * 8 + i < n ? s[i][h] * .0625f : -INFINITY; m = fmaxf(m, s[i][h]); } m = wave_max(m); if (lane == 0) red[wave * QH + h] = m; }   // 256^-0.5
-  __syncthreads(); float sum[QH];
-  UNROLL for (int h = 0; h < QH; h++) { float m = -INFINITY; UNROLL for (int w = 0; w < 8; w++) m = fmaxf(m, red[w * QH + h]); sum[h] = 0.f; UNROLL for (int i = 0; i < 8; i++) { s[i][h] = expf(s[i][h] - m); sum[h] += s[i][h]; } }
-  UNROLL for (int i = 0; i < 8; i++) if (tid * 8 + i < n) UNROLL for (int h = 0; h < QH; h += 4) *(f4 *)(pr + (tid * 8 + i) * QH + h) = f4{s[i][h], s[i][h + 1], s[i][h + 2], s[i][h + 3]};
-  __syncthreads();
-  UNROLL for (int h = 0; h < QH; h++) { const float m = wave_sum(sum[h]); if (lane == 0) red[wave * QH + h] = m; } __syncthreads();
-  f4 acc[2][2] = {}; const int h0 = wave * 2; float inv[2]; UNROLL for (int h = 0; h < 2; h++) { float m = 0.f; UNROLL for (int w = 0; w < 8; w++) m += red[w * QH + h0 + h]; inv[h] = 1.f / m; }
+  __syncthreads(); reduce(top, [](float a, float b) { return fmaxf(a, b); });
+  float sum[QH]; UNROLL for (int h = 0; h < QH; h++) sum[h] = 0.f;
+  for (int j = tid; j < n; j += 256) UNROLL for (int h = 0; h < QH; h += 4) { f4 v = *(const f4 *)(pr + j * QH + h); UNROLL for (int l = 0; l < 4; l++) { v[l] = expf(v[l] - top[h + l]); sum[h + l] += v[l]; } *(f4 *)(pr + j * QH + h) = v; }
+  __syncthreads(); reduce(sum, [](float a, float b) { return a + b; });
+  const int h0 = wave * 2; const float inv[2] = {1.f / sum[h0], 1.f / sum[h0 + 1]};
+  f4 acc[2][2] = {};
   for (int j = 0; j < n; j++) {
     const u16 *v = kv + row(j) + HD + lane * 8; const uint2 pb = *(const uint2 *)(pr + j * QH + h0); const f4 a = bf4(v), b = bf4(v + 4);
     acc[0][0] += a * f_of(pb.x); acc[0][1] += b * f_of(pb.x); acc[1][0] += a * f_of(pb.y); acc[1][1] += b * f_of(pb.y);
