@@ -14,6 +14,7 @@ namespace gufo::models::nemochonk {
 // Mixers: M gated DeltaProduct, * sparse MQA. Feed-forward: E latent mixture of experts, - dense.
 inline constexpr std::string_view kLayerPattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 inline constexpr int kMaxDrafts = 3;   // the depth the MTP layer was trained for
+inline constexpr int kServeDrafts = 2;  // fastest at 128-12000 tokens of context in the 2026-12-17 bench (3 drafts was 1-7% slower)
 
 struct Session;
 struct Memory { void *device; std::size_t bytes; };

@@ -11,5 +11,5 @@ void nemochonk_provider_register(gufo::ext::Registry& registry) {
   registry.AddProvider(gufo::ext::generated::extension_nemochonk::kProvider_nemochonk);
   gufo::ext::RegisterToolDialect(n::MakeToolDialect());
   registry.AddTextProvider({.id = "nemochonk", .probe = &n::Probe, .create = &n::CreateRunner,
-                            .speculative_defaults = {{.backend = "mtp", .max_draft_tokens = n::kMaxDrafts, .min_draft_tokens = 1}}});
+                            .speculative_defaults = {{.backend = "mtp", .max_draft_tokens = n::kServeDrafts, .min_draft_tokens = 1}}});
 }
