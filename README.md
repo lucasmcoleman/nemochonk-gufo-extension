@@ -33,7 +33,7 @@ Prefill (time to read the prompt):
 
 ## Correctness
 
-I compared it with a bf16 vLLM run of the same weights (Mistral's vLLM with ROCm patches) on 4 prompts of 5 to 4,651 tokens:
+I compared 0.1.0 with a bf16 vLLM run of the same weights (Mistral's vLLM with ROCm patches) on 4 prompts of 5 to 4,651 tokens. Later releases give the same answers on these prompts: 0.1.1 matches 0.1.0's greedy text, top choices and perplexity (to 4 decimals), and 0.1.1 to 0.1.4 give bit-for-bit identical outputs.
 
 - **Greedy text:** the first 16 generated tokens match on all 4 prompts.
 - **Perplexity:** within -1.58% to +0.73% of vLLM's.
@@ -67,7 +67,7 @@ The default is 2 drafts per step, the fastest setting in the table above up to 4
 - **One request at a time.** Only `--sessions 1` was measured. More sessions are untested.
 - **Reasoning is always on.** The model knows three efforts: low, high and max. A request that turns reasoning off gets low, and a request that doesn't set it gets high (the model card's default).
 - **Tool calls** use the model's own format, but they haven't been tested end to end.
-- **Long prompts are slow to the first token.** Prefill runs at about 650-700 tokens/s, so a 40,000-token prompt waits about a minute.
+- **Long prompts take a while to the first token.** Prefill runs at about 1,090-1,180 tokens/s (0.1.4, table above), so a 40,000-token prompt waits about 37 s. That is estimated from the 12,000-token rate, not measured through `gufo serve`.
 - **The weights are a preview.** Their licence is Mistral's; see the model card.
 
 ## Tests
