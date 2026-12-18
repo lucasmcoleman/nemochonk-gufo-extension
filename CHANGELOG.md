@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.11 (2026-12-18)
 
+- No gufo patch any more: the tool-call fix merged upstream as gufo#2141 (`cea9eab`), identical to the patch this repo shipped. Use gufo `cea9eab` or later. `patches/` is removed. Built against gufo main `3d8c00cc` with no patch.
 - README: states exactly when the 4-bit copy is used: every batch of 1 to 4 tokens, which includes a prompt chunk of 1 to 4 tokens, not decode alone. Checked with prompts ending in chunks of 1, 2, 3 and 4 tokens: only the logprobs computed in that final chunk change, everything before it is byte-identical to 8 bits, and drafted text matches undrafted text on all runs. The 92.7% agreement figure is labelled as the separate `sim` measurement.
 - `tests/oracle.cpp`: `NEMOCHONK_CHUNK` sets the prompt chunk, for these checks.
 

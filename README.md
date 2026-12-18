@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.10, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.11, experimental. It handles text, plus tool calls in the model's own format. It needs gufo `cea9eab` (2026-12-18) or later. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2. The measurements below used gufo v0.43.0-7 (`4b866ba6`) with the tool-call fix that gufo later merged; the extension also builds against gufo main `3d8c00cc`.
 
 ## Numbers
 
@@ -45,10 +45,9 @@ I compared 0.1.0 with a bf16 vLLM run of the same weights (Mistral's vLLM with R
 
 ## Build
 
-Apply the tool-call patch to gufo (see Limits), configure gufo with the extension folder, then build gufo:
+Use gufo `cea9eab` or later, configure it with the extension folder, then build it:
 
 ```sh
-git -C gufo apply /path/to/nemochonk-gufo-extension/patches/gufo-tool-calls-without-close.patch
 cmake -S gufo -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_HIP=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151 \
   -DGUFO_EXTENSIONS="qwen;nemochonk" -DGUFO_EXTENSION_DIRS=/path/to/nemochonk-gufo-extension
@@ -89,7 +88,7 @@ It costs some accuracy. In a separate measurement with the 4-bit values used in 
 - **gfx1151 only.** The kernels use RDNA 3.5 WMMA instructions and were written for this chip.
 - **One request at a time.** Only `--sessions 1` was measured. More sessions are untested.
 - **Reasoning is always on.** The model knows three efforts: low, high and max. A request that turns reasoning off gets low, and a request that doesn't set it gets high (the model card's default).
-- **Tool calls need a gufo patch.** gufo refuses a tool format without a closing marker, and NemoChonk's calls have none: `[TOOL_CALLS]name[ARGS]{...}` ends with its JSON object. `patches/gufo-tool-calls-without-close.patch` (made against gufo `4b866ba6`) accepts such a format and adds a check to gufo's `json_constraint_test`. The same change is proposed upstream in [gufo#2141](https://github.com/gufo-org/gufo/pull/2141); once it merges, the patch step goes away. Tested through `gufo serve` with one tool: the call, then the answer from the tool's result, streamed and not. Parallel calls are checked in the grammar test only.
+- **Tool calls need gufo `cea9eab` or later.** NemoChonk's calls have no closing marker: `[TOOL_CALLS]name[ARGS]{...}` ends with its JSON object. Older gufo refuses such a format; [gufo#2141](https://github.com/gufo-org/gufo/pull/2141) fixed that. Tested through `gufo serve` with one tool: the call, then the answer from the tool's result, streamed and not. Parallel calls are checked in the grammar test only.
 - **Long prompts take a while to the first token.** Prefill runs at about 1,240-1,310 tokens/s up to 12,000 tokens (0.1.5, table above) and about 1,030 tokens/s at 243,047 tokens (0.1.8). Through `gufo serve`, a 40,227-token prompt waited 33.8 s (0.1.5) and a 243,047-token prompt 236.8 s (0.1.8).
 - **The weights are a preview.** Their licence is Mistral's; see the model card.
 
@@ -98,7 +97,7 @@ It costs some accuracy. In a separate measurement with the 4-bit values used in 
 - `tests/text_test.cpp`: checks the chat format and tokenizer against token ids that `mistral_common` produced.
 - `tests/options_test.cpp`: checks how `NEMOCHONK_DENSE4` is read. No GPU needed: `c++ -std=c++23 tests/options_test.cpp -o options_test && ./options_test`.
 - `tests/oracle.cpp` with `tests/build_oracle.sh`: engine checks and the benchmark above. This needs a gufo checkout and its build tree next to this folder.
-- The tool-call patch adds `TestToolSyntaxWithoutClose` to gufo's `json_constraint_test`: configure gufo with `-DBUILD_TESTING=ON`, then `ninja -C build json_constraint_test && build/json_constraint_test`.
+- gufo's own `json_constraint_test` covers tool formats without a closing marker (`TestToolSyntaxWithoutClose`): configure gufo with `-DBUILD_TESTING=ON`, then `ninja -C build json_constraint_test && build/json_constraint_test`.
 
 ## Licence
 
@@ -107,6 +106,5 @@ MIT. Parts come from other MIT projects:
 - **Kernel layouts:** follow gufo's own kernels (gufo contributors).
 - **JSON and pre-tokenizer code:** from [inkling2-gufo](https://github.com/headbouyJB/inkling2-gufo).
 - **Prompt-cache adapter:** follows [mimo-v26-gufo-extension](https://github.com/felladrin/mimo-v26-gufo-extension).
-- **Tool-call patch:** [gufochonk](https://github.com/boomskats/gufochonk) patches gufo the same way for this model.
 
 Their licences are in `LICENSE` and `third_party/`.
