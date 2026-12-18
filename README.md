@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.9, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.10, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
 
 ## Numbers
 
@@ -82,7 +82,7 @@ Decode reads the dense weights (attention projections, shared experts, dense FFN
 
 Tokens/s, 8-bit → 4-bit.
 
-It costs some accuracy. With the 4-bit values used everywhere, prompts included, the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits, either set of output projections alone made the long prompt's perplexity more than 50% worse (with a plain max/7 scale), and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality.
+It costs some accuracy. With the 4-bit values used everywhere, prompts included, the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits, either set of output projections alone made the long prompt's perplexity more than 50% worse (with a plain max/7 scale), and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality. Unset, empty or `0` keeps 8 bits; any other value stops the engine with an error.
 
 ## Limits
 
@@ -96,6 +96,7 @@ It costs some accuracy. With the 4-bit values used everywhere, prompts included,
 ## Tests
 
 - `tests/text_test.cpp`: checks the chat format and tokenizer against token ids that `mistral_common` produced.
+- `tests/options_test.cpp`: checks how `NEMOCHONK_DENSE4` is read. No GPU needed: `c++ -std=c++23 tests/options_test.cpp -o options_test && ./options_test`.
 - `tests/oracle.cpp` with `tests/build_oracle.sh`: engine checks and the benchmark above. This needs a gufo checkout and its build tree next to this folder.
 - The tool-call patch adds `TestToolSyntaxWithoutClose` to gufo's `json_constraint_test`: configure gufo with `-DBUILD_TESTING=ON`, then `ninja -C build json_constraint_test && build/json_constraint_test`.
 

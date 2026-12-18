@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.10 (2026-12-18)
+
+- `NEMOCHONK_DENSE4` is read strictly. In 0.1.9 any set value, `0` and empty included, turned the 4-bit option on. Now unset, empty or `0` keeps 8 bits, `1` and `sim` select the option, and anything else stops the engine with an error. `tests/options_test.cpp` covers these cases. Outputs are unchanged: byte-identical to 0.1.5 by default and to 0.1.9 with `NEMOCHONK_DENSE4=1`.
+
 ## 0.1.9 (2026-12-18)
 
 - Opt-in 4-bit dense weights for decode: `NEMOCHONK_DENSE4=1` adds 4-bit copies (signed nibbles, a bf16 scale per 32 chosen by a least-squares search) of the GDP and MQA input projections, shared experts, dense FFNs, router and expert latents. Decode without drafts goes from 35.5 to 46.0 tokens/s at 1,024 tokens of context; with 2 drafts at 12,000, from 61.9 to 70.1. Memory grows by 1.92 GB. Quality and the groups left at 8 bits are in the README. `NEMOCHONK_DENSE4=sim` writes the 4-bit values into the 8-bit weights, for quality checks.

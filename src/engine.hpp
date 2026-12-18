@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,16 @@ namespace gufo::models::nemochonk {
 inline constexpr std::string_view kLayerPattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 inline constexpr int kMaxDrafts = 3;   // the depth the MTP layer was trained for
 inline constexpr int kServeDrafts = 2;  // fastest at 128-12000 tokens of context in the 2026-12-17 bench (3 drafts was 1-7% slower)
+
+// NEMOCHONK_DENSE4: unset, empty or "0" keeps the 8-bit weights (default); "1" adds 4-bit copies for decode; "sim" puts the
+// 4-bit values in every path, for quality checks. Anything else throws std::runtime_error.
+inline int Dense4Mode(const char *value) {
+  const std::string_view v = value ? value : "";
+  if (v.empty() || v == "0") return 0;
+  if (v == "1") return 1;
+  if (v == "sim") return 2;
+  throw std::runtime_error("nemochonk: NEMOCHONK_DENSE4 must be 0, 1 or sim, not \"" + std::string(v) + "\"");
+}
 
 struct Session;
 struct Memory { void *device; std::size_t bytes; };

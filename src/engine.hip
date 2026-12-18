@@ -97,7 +97,7 @@ struct Engine::Impl {
   float *S{}; u16 *A{}, *B{}, *F{}, *U0{}, *U1{}, *H{}, *G{}, *O{}, *W{}, *M{}, *MH{}; float *G32{}, *AO{}, *qs{}, *hs{}, *y{}, *r{}, *wt{}, *scores{}, *probs{}, *qw{}, *logits{};
   u8 *qx{}, *h8{}, *qi{}; int *ids{}, *idx{}, *cnt{}, *gcount{}, *gstart{}, *glist{}, *gn{}; int4 *gblocks{};
   int *pid{}, *vid{}; float *host_logits{}; std::byte *staging{};
-  int dense4{!std::getenv("NEMOCHONK_DENSE4") ? 0 : std::string(std::getenv("NEMOCHONK_DENSE4")) == "sim" ? 2 : 1};
+  int dense4{Dense4Mode(std::getenv("NEMOCHONK_DENSE4"))};
   bool profile{std::getenv("NEMOCHONK_PROFILE") != nullptr}; std::map<std::string, std::pair<double, int>> times; std::chrono::steady_clock::time_point last;
 
   template <class T> T *Device(std::size_t n) { void *p{}; Check(hipMalloc(&p, n * sizeof(T)), "device memory"); device.push_back(p); bytes += n * sizeof(T); return static_cast<T *>(p); }
