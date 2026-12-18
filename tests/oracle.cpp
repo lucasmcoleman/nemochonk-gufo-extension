@@ -1,5 +1,7 @@
 // oracle DIR PROMPTS OUT [bench]: prompts ("name id id ...") -> per-token top-20 logprobs and 16 greedy tokens, as the vLLM
 // reference writes them; then checks that drafting gives the same text, and with `bench` measures speed.
+// oracle DIR PROMPTS OUT profile N DRAFTS TOKENS: no checks; decodes TOKENS tokens after an N-token prompt and prints the
+// CLOCK_MONOTONIC and CLOCK_BOOTTIME window around it, for a kernel trace (rocprofv3 --kernel-trace) of decode alone.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8,6 +10,8 @@
 #include <functional>
 #include <numeric>
 #include <sstream>
+#include <string>
+#include <time.h>
 
 #include "../src/engine.hpp"
 
@@ -38,6 +42,17 @@ int main(int argc, char **argv) try {
   std::setvbuf(stdout, nullptr, _IOLBF, 0); const bool bench = argc > 4; auto t0 = Clock::now(); Engine e(argv[1], 16384, 2048);
   std::printf("loaded in %.1f s: weights %.2f GB, scratch %.2f GB, session %.3f GB\n", Ms(t0) / 1e3, e.weight_bytes() / 1e9, e.scratch_bytes() / 1e9, e.session_bytes() / 1e9);
   Session *s = e.Create(); std::ifstream in(argv[2]); std::ofstream out(argv[3]); std::string line; bool first = true; const int V = e.vocab(); std::vector<int> longest;
+  if (argc > 7 && std::string(argv[4]) == "profile") {
+    while (std::getline(in, line)) { std::istringstream is(line); std::string name; is >> name; std::vector<int> ids; for (int i; is >> i;) ids.push_back(i); if (ids.size() > longest.size()) longest = ids; }
+    const int n = std::stoi(argv[5]), d = std::stoi(argv[6]), tokens = std::stoi(argv[7]); std::vector<int> ids, g; Engine::Logits l;
+    while ((int)ids.size() < n) ids.insert(ids.end(), longest.begin(), longest.end()); ids.resize(n);
+    Prompt(e, s, ids, &l); Greedy(e, s, l, 32, d, g); Prompt(e, s, ids, &l);   // warm up
+    const auto ns = [](clockid_t c) { timespec x; clock_gettime(c, &x); return (long long)x.tv_sec * 1000000000LL + x.tv_nsec; };
+    const long long m0 = ns(CLOCK_MONOTONIC), b0 = ns(CLOCK_BOOTTIME); t0 = Clock::now(); const int steps = Greedy(e, s, l, tokens, d, g); const double ms = Ms(t0);
+    const long long m1 = ns(CLOCK_MONOTONIC), b1 = ns(CLOCK_BOOTTIME);
+    std::printf("profile prompt %d drafts %d: %d tokens in %d steps, %.1f ms (%.1f tok/s, %.2f ms/step)\nwindow monotonic %lld %lld boottime %lld %lld\n", n, d, tokens, steps, ms, tokens / ms * 1e3, ms / steps, m0, m1, b0, b1);
+    e.Destroy(s); return 0;
+  }
   out << "{";
   while (std::getline(in, line)) {
     std::istringstream is(line); std::string name; is >> name; std::vector<int> ids; for (int i; is >> i;) ids.push_back(i);
