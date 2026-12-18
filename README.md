@@ -82,7 +82,7 @@ Decode reads the dense weights (attention projections, shared experts, dense FFN
 
 Tokens/s, 8-bit → 4-bit.
 
-It costs some accuracy. With the 4-bit values used everywhere, prompts included, the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits the output projections alone made perplexity about 50% worse, and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality.
+It costs some accuracy. With the 4-bit values used everywhere, prompts included, the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits, either set of output projections alone made the long prompt's perplexity more than 50% worse (with a plain max/7 scale), and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality.
 
 ## Limits
 
