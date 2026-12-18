@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `patches/gufo-tool-calls-without-close.patch` now matches gufo#2141's second commit, which moves the check into `ToolSyntax::EndsItself()` so `json_constraint.cpp` stays within gufo's line cap. Behavior is the same.
 - Long context is measured: with `--context 262144` (59,589 MiB of GTT), a needle test finds all three needles at 126,047 and 243,047 tokens. The first token takes 143.7 s and 567.7 s.
 - The tool-call patch is proposed upstream as [gufo#2141](https://github.com/gufo-org/gufo/pull/2141). The shipped patch now matches it (its test is wrapped to gufo's 80 columns; the fix itself is unchanged).
 

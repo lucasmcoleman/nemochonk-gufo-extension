@@ -1,22 +1,33 @@
 diff --git a/src/runtime/constraint/json_constraint.cpp b/src/runtime/constraint/json_constraint.cpp
-index 8b5270ed..c3ba6ce8 100644
+index 8b5270ed..42307913 100644
 --- a/src/runtime/constraint/json_constraint.cpp
 +++ b/src/runtime/constraint/json_constraint.cpp
-@@ -2689,7 +2689,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
+@@ -2689,7 +2689,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
  std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
      std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
      bool required, bool parallel, const ToolSyntax& syntax) {
 -  if (syntax.open.empty() || syntax.close.empty())
-+  // A call may end without a close literal when its arguments are one JSON
-+  // object after a name suffix: the object's last brace ends it (Mistral's
-+  // [TOOL_CALLS]NAME[ARGS]{...}). Tagged and keyword arguments have no such
-+  // end.
-+  const bool ends_itself = !syntax.name_suffix.empty() && !syntax.tagged &&
-+                           !syntax.values.keyword_root;
-+  if (syntax.open.empty() || (syntax.close.empty() && !ends_itself))
++  if (syntax.open.empty() || (syntax.close.empty() && !syntax.EndsItself()))
      Invalid("a tool syntax needs open and close literals");
    return BuildTools(std::move(answer), std::move(tools), required, parallel,
                      &syntax);
+diff --git a/src/runtime/constraint/json_constraint.hpp b/src/runtime/constraint/json_constraint.hpp
+index d536fd63..ed070b2a 100644
+--- a/src/runtime/constraint/json_constraint.hpp
++++ b/src/runtime/constraint/json_constraint.hpp
+@@ -121,6 +121,12 @@ public:
+     // A complete call header (`open` + `name_prefix`) written inside the
+     // reasoning phase ends it, as for the Qwen grammar.
+     bool reasoning_header{false};
++    // Whether a call may end without `close`: JSON arguments after a
++    // name_suffix end with their object's last brace (Mistral's
++    // [TOOL_CALLS]NAME[ARGS]{...}). Tagged and keyword arguments do not.
++    bool EndsItself() const {
++      return !name_suffix.empty() && !tagged && !values.keyword_root;
++    }
+     auto operator<=>(const ToolSyntax&) const = default;
+   };
+   // The descriptor of a built-in native format; kJson has none
 diff --git a/tests/runtime/constraint/json_constraint_test.cpp b/tests/runtime/constraint/json_constraint_test.cpp
 index be7109ef..6ffc3d12 100644
 --- a/tests/runtime/constraint/json_constraint_test.cpp
