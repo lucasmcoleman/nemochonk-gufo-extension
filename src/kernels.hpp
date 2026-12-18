@@ -145,8 +145,10 @@ KERNEL(256) k_embed(const u16 *table, const int *ids, float *S) {
   UNROLL for (int c = threadIdx.x * 4; c < D; c += 1024) { const f4 v = bf4(table + id * D + c); UNROLL for (int k = 0; k < 3; k++) *(f4 *)(S + ((i64)blockIdx.x * 3 + k) * D + c) = v; }
 }
 // Writes the update u0 + u1 to the streams (x = x * keep + u * gain), then reads up to two norms of their mixes.
-struct Write { float keep[3], gain[3]; };
-struct Read { const u16 *w; u16 *out; float mix[3]; };
+// Zero by default: a block whose next layer has no MoE never sets its shortcut, and a garbage Read there made k_residual read
+// address 0 (or write into a live buffer) on about half the runs (2026-12-17).
+struct Write { float keep[3]{}, gain[3]{}; };
+struct Read { const u16 *w{}; u16 *out{}; float mix[3]{}; };
 KERNEL(256) k_residual(float *S, const u16 *u0, const u16 *u1, Write wr, Read a, Read b, float eps) {
   __shared__ float red[8][2]; const i64 t = blockIdx.x; float *s = S + t * 3 * D; f4 ma[3], mb[3]; float sa = 0.f, sbb = 0.f;
   UNROLL for (int i = 0; i < 3; i++) {
@@ -302,6 +304,39 @@ KERNEL(256) k_mqa_attend(const float *P, const u16 *kv, const int *idx, const in
     acc[0][0] += a * f_of(pb.x); acc[0][1] += b * f_of(pb.x); acc[1][0] += a * f_of(pb.y); acc[1][1] += b * f_of(pb.y);
   }
   UNROLL for (int h = 0; h < 2; h++) UNROLL for (int j = 0; j < 2; j++) *(f4 *)(out + t * QH * HD + (h0 + h) * HD + lane * 8 + 4 * j) = acc[h][j] * inv[h];
+}
+
+// ---- Few tokens (decode, verify, drafts): one block per token leaves most of the GPU idle, so a token's keys are split in runs of
+// SPLIT; block (s, t) gives the 16 heads' partial softmax over run s (max, sum, unnormalized values) and k_mqa_merge joins the runs.
+// A token sees at most SEL keys, so it has at most MAX_SPLITS runs. Each token's runs depend only on its own keys, whatever the batch.
+constexpr int SPLIT = 32, MAX_SPLITS = SEL / SPLIT, PART = QH * HD + 2 * QH;   // PART: floats of one run's partial
+KERNEL(256) k_mqa_part(const float *P, const u16 *kv, const int *idx, const int *count, int p0, float *part) {
+  __shared__ float sc[SPLIT][QH]; const i64 t = blockIdx.y; const int s = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int n = count ? count[t] : p0 + t + 1, j0 = s * SPLIT; if (j0 >= n) return;
+  const int *list = idx ? idx + t * SEL : nullptr; const auto row = [&](int j) { return (i64)(list ? list[j] : j) * 2 * HD; };
+  f4 qr[QH][2]; const float *qs = P + t * PN + lane * 8; UNROLL for (int h = 0; h < QH; h++) { qr[h][0] = *(const f4 *)(qs + h * HD); qr[h][1] = *(const f4 *)(qs + h * HD + 4); }
+  UNROLL for (int i = 0; i < SPLIT / 8; i++) {   // a wave scores a key, a lane 8 of its 256 columns
+    const int k = wave + i * 8, j = j0 + k; float sh[QH];
+    if (j < n) { const u16 *kp = kv + row(j) + lane * 8; const f4 a = bf4(kp), b = bf4(kp + 4); UNROLL for (int h = 0; h < QH; h++) sh[h] = wave_sum(dot4(a, qr[h][0]) + dot4(b, qr[h][1])) * .0625f; }   // 256^-0.5
+    else UNROLL for (int h = 0; h < QH; h++) sh[h] = -INFINITY;
+    if (lane == 0) UNROLL for (int h = 0; h < QH; h++) sc[k][h] = sh[h];
+  }
+  __syncthreads();
+  float *o = part + (t * MAX_SPLITS + s) * PART;
+  { const int h = tid >> 4, k = tid & 15; const float a = sc[k][h], b = sc[k + 16][h]; float m = fmaxf(a, b); UNROLL for (int x = 8; x > 0; x >>= 1) m = fmaxf(m, __shfl_xor(m, x));
+    const float ea = expf(a - m), eb = expf(b - m); float l = ea + eb; UNROLL for (int x = 8; x > 0; x >>= 1) l += __shfl_xor(l, x);
+    __syncthreads(); sc[k][h] = ea; sc[k + 16][h] = eb; if (k == 0) { o[QH * HD + h] = m; o[QH * HD + QH + h] = l; } }
+  __syncthreads();
+  const int c = (tid & 63) * 4, h0 = (tid >> 6) * 4, last = min(SPLIT, n - j0); f4 acc[4] = {};
+  for (int k = 0; k < last; k++) { const f4 v = bf4(kv + row(j0 + k) + HD + c), p = *(const f4 *)&sc[k][h0]; UNROLL for (int h = 0; h < 4; h++) acc[h] += v * p[h]; }
+  UNROLL for (int h = 0; h < 4; h++) *(f4 *)(o + (h0 + h) * HD + c) = acc[h];
+}
+KERNEL(256) k_mqa_merge(const float *part, const int *count, int p0, float *out) {
+  const i64 t = blockIdx.x; const int tid = threadIdx.x, h = tid >> 4, c = (tid & 15) * 16, n = count ? count[t] : p0 + t + 1, runs = (n + SPLIT - 1) / SPLIT;
+  const float *base = part + t * MAX_SPLITS * PART; float m = -INFINITY; for (int s = 0; s < runs; s++) m = fmaxf(m, base[s * PART + QH * HD + h]);
+  f4 acc[4] = {}; float l = 0.f;
+  for (int s = 0; s < runs; s++) { const float *o = base + s * PART, w = expf(o[QH * HD + h] - m); l += w * o[QH * HD + QH + h]; UNROLL for (int i = 0; i < 4; i++) acc[i] += *(const f4 *)(o + h * HD + c + 4 * i) * w; }
+  const float inv = 1.f / l; UNROLL for (int i = 0; i < 4; i++) *(f4 *)(out + t * QH * HD + h * HD + c + 4 * i) = acc[i] * inv;
 }
 
 // ---- Latent MoE. Experts are MXFP4: e2m1 nibbles (low first), one ue8m0 scale per 32, scales grouped by 32 rows as Lin's. ----

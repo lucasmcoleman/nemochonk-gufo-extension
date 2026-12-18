@@ -102,8 +102,8 @@ struct Engine::Impl {
   template <class T> T *Device(std::size_t n) { void *p{}; Check(hipMalloc(&p, n * sizeof(T)), "device memory"); device.push_back(p); bytes += n * sizeof(T); return static_cast<T *>(p); }
   template <class T> T *Pinned(std::size_t n) { void *p{}; Check(hipHostMalloc(&p, n * sizeof(T), 0), "pinned memory"); pinned.push_back(p); return static_cast<T *>(p); }
   void Sync() { Check(hipStreamSynchronize(q), "GPU"); }
-  void Mark(const char *what) {
-    if (!profile) return; Sync(); const auto now = std::chrono::steady_clock::now(); auto &t = times[what]; t.first += std::chrono::duration<double, std::milli>(now - last).count(); ++t.second; last = now;
+  void Mark(const char *what) {   // profile mode: a GPU fault is reported with the stage it happened in
+    if (!profile) return; Check(hipStreamSynchronize(q), what); const auto now = std::chrono::steady_clock::now(); auto &t = times[what]; t.first += std::chrono::duration<double, std::milli>(now - last).count(); ++t.second; last = now;
   }
 
   // ---- Loading ----
@@ -199,7 +199,7 @@ struct Engine::Impl {
     G = Device<u16>(C * GIN); G32 = Device<float>(C * PN); O = Device<u16>(C * GOUT); W = Device<u16>(C * 12288); M = Device<u16>(C * 2 * D); AO = Device<float>(C * QH * HD);
     qx = Device<u8>(C * 12288); qs = Device<float>(C * 12288 / 32); h8 = Device<u8>(std::max(places * EH, (std::size_t)MAXROWS * TOPK * EH * 4)); hs = Device<float>(places * EH / 32); y = Device<float>(pairs * LAT); r = Device<float>(C * LAT); wt = Device<float>(pairs); ids = Device<int>(pairs);
     gcount = Device<int>(NE); gstart = Device<int>(NE); glist = Device<int>(places); gblocks = Device<int4>(NE + pairs / 16 + 1); gn = Device<int>(1);
-    qi = Device<u8>(C * IH * ID); qw = Device<float>(C * IH); scores = Device<float>(sub * ctx); idx = Device<int>(sub * SEL); cnt = Device<int>(sub); probs = Device<float>(sub * SEL * QH);
+    qi = Device<u8>(C * IH * ID); qw = Device<float>(C * IH); scores = Device<float>(sub * ctx); idx = Device<int>(sub * SEL); cnt = Device<int>(sub); probs = Device<float>(std::max(sub * SEL * QH, (std::size_t)MAXROWS * MAX_SPLITS * PART));
     logits = Device<float>((std::size_t)MAXROWS * VOCAB); host_logits = Pinned<float>((std::size_t)MAXROWS * VOCAB); pid = Pinned<int>(C + MAXROWS); vid = Pinned<int>(MAXROWS);
   }
 
@@ -231,7 +231,10 @@ struct Engine::Impl {
     for (int o = 0; o < T; o += SUB) {
       const int n = std::min(SUB, T - o), p = p0 + o, keys = p + n;
       if (select) { k_mqa_score<<<dim3((keys + KEYS - 1) / KEYS, (n + 3) / 4), 256, 0, q>>>(ik, is, qi + (i64)o * IH * ID, qw + o * IH, scores, keys, p, n); Mark("mqa score"); k_mqa_pick<<<n, 256, 0, q>>>(scores, keys, p, idx, cnt); Mark("mqa pick"); }
-      k_mqa_attend<<<n, 256, 0, q>>>(G32 + (i64)o * PN, kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs, AO + (i64)o * QH * HD); Mark("mqa attend");
+      if (n <= MAXROWS) {   // probs holds the partials: MAXROWS * MAX_SPLITS * PART floats
+        k_mqa_part<<<dim3((std::min(SEL, keys) + SPLIT - 1) / SPLIT, n), 256, 0, q>>>(G32 + (i64)o * PN, kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs);
+        k_mqa_merge<<<n, 256, 0, q>>>(probs, select ? cnt : nullptr, p, AO + (i64)o * QH * HD); Mark("mqa attend");
+      } else { k_mqa_attend<<<n, 256, 0, q>>>(G32 + (i64)o * PN, kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs, AO + (i64)o * QH * HD); Mark("mqa attend"); }
     }
     Mat<1, 0, 0>(a.out, AO, QH * HD, U0, D, false, T); Mark("mqa out");
   }
@@ -251,7 +254,7 @@ struct Engine::Impl {
   // T tokens at p0: hidden states (after the final norm) to `hidden`.
   void Run(Session &s, const int *tokens, int T, int p0, u16 *hidden) {
     const Read none{}; const Write keep{}; readout.out = hidden; last = std::chrono::steady_clock::now();
-    k_embed<<<T, 256, 0, q>>>(embed, tokens, S); Residual(nullptr, nullptr, keep, blocks[0].mix, blocks[0].shortcut, T);
+    k_embed<<<T, 256, 0, q>>>(embed, tokens, S); Mark("embed"); Residual(nullptr, nullptr, keep, blocks[0].mix, blocks[0].shortcut, T);
     for (std::size_t i = 0; i < blocks.size(); ++i) {
       const Block &b = blocks[i]; const Read &a = i + 1 < blocks.size() ? blocks[i + 1].mix : readout, &c = i + 1 < blocks.size() ? blocks[i + 1].shortcut : none;
       if (b.gdp >= 0) RunGdp(gdp[b.gdp], s, b.gdp, T, p0); else RunMqa(mqa[b.mqa], s.kv[b.mqa], s.ik[b.mqa], s.is[b.mqa], T, p0);

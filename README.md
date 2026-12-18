@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.0, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.1, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
 
 ## Numbers
 
@@ -14,20 +14,20 @@ Decode speed in tokens/s, by prompt length and by number of drafted tokens:
 
 | Prompt tokens | 0 drafts | 1 draft | 2 drafts (default) | 3 drafts |
 | --- | --- | --- | --- | --- |
-| 128 | 34.8 | 47.5 | **48.6** | 46.9 |
-| 1,024 | 32.2 | 44.2 | **45.3** | 42.2 |
-| 4,096 | 29.2 | 40.0 | **40.9** | 38.3 |
-| 12,000 | 29.1 | 45.1 | **50.9** | 50.3 |
+| 128 | 35.4 | 48.4 | **49.4** | 46.5 |
+| 1,024 | 35.3 | 44.9 | **50.2** | 45.8 |
+| 4,096 | 34.9 | 46.3 | **45.7** | 42.6 |
+| 12,000 | 34.6 | 51.3 | **57.3** | 57.1 |
 
 Prefill (time to read the prompt):
 
 | Prompt tokens | Time | Tokens/s |
 | --- | --- | --- |
-| 1,024 | 1.5 s | 667 |
-| 4,096 | 5.8 s | 707 |
-| 12,000 | 17.7 s | 678 |
+| 1,024 | 1.5 s | 668 |
+| 4,096 | 5.8 s | 712 |
+| 12,000 | 17.6 s | 683 |
 
-**Through `gufo serve`:** a 40,227-token prompt read at 645.5 tokens/s, so the first token came after 62.4 s. Decode then ran at 44.1 tokens/s with 2 drafts. Of 1,808 drafted tokens, 1,280 were accepted (71%).
+**Through `gufo serve` (0.1.0):** a 40,227-token prompt read at 645.5 tokens/s, so the first token came after 62.4 s. Decode then ran at 44.1 tokens/s with 2 drafts. Of 1,808 drafted tokens, 1,280 were accepted (71%).
 
 **Memory:** 56,973 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1`.
 
