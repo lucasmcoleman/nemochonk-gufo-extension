@@ -89,6 +89,39 @@ template <int B, int F32, int NORM, int ACT> KERNEL(256) k_matvec(const void *x,
   }
 }
 
+// ---- The drafter's output head at 4 bits. A draft only proposes (the target verifies it over the int8 head), so it reads half
+// the bytes: a Lin with two weights a byte (low nibble first) and scale = max / 7, made from the int8 head at load. ----
+DEV float sn(u32 w, int bit) { return (float)((int)(w << (28 - bit)) >> 28); }   // signed nibble at `bit`
+KERNEL(256) k_requant4(Lin m, u8 *w, u16 *sc, int stride) {   // grid (rows, K / 256): a wave per block of 32
+  const int lane = threadIdx.x & 31, kb = blockIdx.y * 8 + (threadIdx.x >> 5), row = blockIdx.x, c = kb * 32 + lane;
+  const i64 at = ((i64)(row / 32) * (m.K / 32) + kb) * 32 + slot_of(row & 31);
+  const float v = (float)(signed char)m.w[(i64)row * m.stride + c] * bf(m.sc[at]);
+  const u16 s = to_bf(wave_max(fabsf(v)) / 7.f); const float f = bf(s); const int x = f > 0.f ? (int)fminf(fmaxf(rintf(v / f), -7.f), 7.f) : 0;
+  const int odd = __shfl_down(x, 1); if (!(lane & 1)) w[(i64)row * stride + c / 2] = (u8)((x & 15) | (odd & 15) << 4);
+  if (lane == 0) sc[at] = s;
+}
+// out = W x for one bf16 token, as k_matvec<1, 0, 0, 0> with out32.
+KERNEL(256) k_matvec4(const u16 *x, Lin m, float *out) {
+  constexpr int R = 4; __shared__ float lds[32 * PAD];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row0 = (blockIdx.x * 8 + wave) * R, K = m.K, tok[1] = {0}; float sum[R] = {};
+  for (int col0 = 0; col0 < K; col0 += 1024) {
+    stage<1, 0>(lds, x, 0, tok, K, col0); __syncthreads();
+    const int c = col0 + lane * 32;
+    if (c < K) {
+      uint4 q[R]; float scale[R]; const u16 *sc = m.sc + ((i64)blockIdx.x * (K / 32) + c / 32) * 32;
+      UNROLL for (int r = 0; r < R; r++) { q[r] = *(const uint4 *)(m.w + (i64)(row0 + r) * m.stride + c / 2); scale[r] = bf(sc[slot_of(wave * R + r)]); }
+      float dot[R] = {};
+      UNROLL for (int g = 0; g < 8; g++) {   // weights 4g..4g+3: word g / 2, nibbles from bit 16 (g & 1)
+        const f4 v = *(const f4 *)(lds + lane * PAD + g * 4); const int b = (g & 1) * 16;
+        UNROLL for (int r = 0; r < R; r++) { const u32 p = ((const u32 *)&q[r])[g >> 1]; dot[r] += sn(p, b) * v.x + sn(p, b + 4) * v.y + sn(p, b + 8) * v.z + sn(p, b + 12) * v.w; }
+      }
+      UNROLL for (int r = 0; r < R; r++) sum[r] += scale[r] * dot[r];
+    }
+    __syncthreads();
+  }
+  UNROLL for (int r = 0; r < R; r++) { const float y = wave_sum(sum[r]); if (lane == 0) out[row0 + r] = y; }
+}
+
 // ---- Large batches: int8 activations with one scale per 32 inputs, WMMA. ----
 DEV i32x8 wmma(uint4 a, uint4 b, i32x8 c) {
   return (i32x8)__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, *(const i32x4 *)&a, true, *(const i32x4 *)&b, (int __attribute__((__vector_size__(32))))c, true);

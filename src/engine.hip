@@ -92,7 +92,7 @@ struct Session {
 struct Engine::Impl {
   hipStream_t q{}; int ctx{0}, chunk{0}; std::size_t bytes{0}, weights{0}; std::vector<void *> device, pinned;
   std::vector<Block> blocks; std::vector<Gdp> gdp; std::vector<Mqa> mqa; std::vector<Moe> moe;   // the last mqa and moe are the drafter's
-  u16 *embed{}, *we{}, *wh{}; Lin head, eagle; Read readout, mtp_mix, mtp_shortcut, mtp_pre, mtp_out;
+  u16 *embed{}, *we{}, *wh{}; Lin head, head4, eagle; Read readout, mtp_mix, mtp_shortcut, mtp_pre, mtp_out;   // head4: the drafter's 4-bit copy of head
   // Scratch, for `chunk` tokens.
   float *S{}; u16 *A{}, *B{}, *F{}, *U0{}, *U1{}, *H{}, *G{}, *O{}, *W{}, *M{}, *MH{}; float *G32{}, *AO{}, *qs{}, *hs{}, *y{}, *r{}, *wt{}, *scores{}, *probs{}, *qw{}, *logits{};
   u8 *qx{}, *h8{}, *qi{}; int *ids{}, *idx{}, *cnt{}, *gcount{}, *gstart{}, *glist{}, *gn{}; int4 *gblocks{};
@@ -186,6 +186,8 @@ struct Engine::Impl {
     }
     if (blocks.size() != NBLOCKS || gdp.size() != NGDP || mqa.size() != NMQA) throw std::runtime_error("nemochonk: unexpected layer pattern");
     readout = LoadRead(f, "norm.weight", "wide_residual_readout.read_logit"); head = Load(f, D, {{"output", VOCAB}});
+    { const int stride = D / 2 + ROW_GAP; u8 *w = Device<u8>((std::size_t)VOCAB * stride); u16 *sc = Device<u16>((std::size_t)VOCAB / 32 * D);
+      k_requant4<<<dim3(VOCAB, D / 256), 256, 0, q>>>(head, w, sc, stride); Sync(); head4 = {w, sc, VOCAB, D, stride}; }
     const std::string l = "mtp_layers.0."; mqa.push_back(LoadMqa(f, l + "attention.")); moe.push_back(LoadMoe(f, l)); eagle = Load(f, 2 * D, {{"mtp_linear", D}});
     we = Upload<u16>(f.Bf16("mtp_norm_e.weight", D), D); wh = Upload<u16>(f.Bf16("mtp_norm_h.weight", D), D);
     mtp_mix = LoadRead(f, l + "attention_norm.weight", ""); mtp_mix.out = A; mtp_shortcut = LoadRead(f, l + "shortcut_moe_pre_norm.weight", ""); mtp_shortcut.out = B;
@@ -271,7 +273,7 @@ struct Engine::Impl {
     k_mtp_in<<<n, 256, 0, q>>>(embed, tokens, h, we, wh, M, EPS); Mat<0, 0, 0>(eagle, M, 2 * D, U0, D, false, n); k_residual<<<n, 256, 0, q>>>(S, U0, nullptr, set, mtp_mix, mtp_shortcut, EPS); Mark("draft in");
     if (!draft) { Mat<0, 0, 0>(Rows(a.proj, PK, PIW - PK), A, D, G32 + PK, PN, true, n); StoreKeys(a, kv, ik, is, n, p0, false); Mark("draft keys"); return; }
     RunMqa(a, kv, ik, is, n, p0); Residual(U0, nullptr, add, mtp_pre, none, n); RunMoe(moe.back(), n); Residual(U0, U1, add, mtp_out, none, n);
-    Mat<0, 0, 0>(head, MH + (i64)(n - 1) * D, D, logits, VOCAB, true, 1); k_argmax<<<1, 256, 0, q>>>(logits, draft); Mark("draft head");
+    k_matvec4<<<VOCAB / 32, 256, 0, q>>>(MH + (i64)(n - 1) * D, head4, logits); k_argmax<<<1, 256, 0, q>>>(logits, draft); Mark("draft head");
   }
   void Head(const u16 *hidden, int n, Logits *out) {
     Mat<0, 0, 0>(head, hidden, D, logits, VOCAB, true, n); Check(hipMemcpyAsync(host_logits, logits, (std::size_t)n * VOCAB * 4, hipMemcpyDeviceToHost, q), "logits"); Sync(); Mark("head");
