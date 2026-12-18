@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9 (2026-12-18)
+
+- Opt-in 4-bit dense weights for decode: `NEMOCHONK_DENSE4=1` adds 4-bit copies (signed nibbles, a bf16 scale per 32 chosen by a least-squares search) of the GDP and MQA input projections, shared experts, dense FFNs, router and expert latents. Decode without drafts goes from 35.5 to 46.0 tokens/s at 1,024 tokens of context; with 2 drafts at 12,000, from 61.9 to 70.1. Memory grows by 1.92 GB. Quality and the groups left at 8 bits are in the README. `NEMOCHONK_DENSE4=sim` writes the 4-bit values into the 8-bit weights, for quality checks.
+- The default is unchanged: the golden outputs are byte-identical to 0.1.5's.
+
 ## 0.1.8 (2026-12-18)
 
 - Decode slows less at long context. The attention key pick runs as one block per token, and decode has only 1 to 4 tokens, so it waited on memory. It now uses 1,024 threads with 4 loads in flight each and picks each radix byte with a block scan instead of a serial loop. It picks the same keys: the golden outputs are byte-identical, and a micro-benchmark matches entry for entry. One pick at 131,072 positions takes 0.145 ms instead of 0.476 ms. After a 131,072-token prompt, a decode step takes 30.63 ms instead of 32.91 ms without drafts, and 2 drafts give 59.0 tokens/s instead of 56.1. Through `gufo serve`, decode after 243,047 tokens runs at 52.7 tokens/s instead of 46.6, and the first token comes after 236.8 s instead of 242.7 s. Speed up to 12,000 tokens is unchanged.

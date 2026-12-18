@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.8, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.9, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
 
 ## Numbers
 
@@ -63,6 +63,26 @@ build/gufo serve llm --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
 ```
 
 The default is 2 drafts per step, the fastest setting in the table above up to 4,096 tokens of context. At 12,000, 3 drafts is 1.8% faster (62.6 against 61.5 tokens/s). The MTP layer was trained for 3.
+
+### Faster decode with 4-bit dense weights (opt-in)
+
+```sh
+NEMOCHONK_DENSE4=1 build/gufo serve llm --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --context 65536 --sessions 1 --speculative mtp
+```
+
+Decode reads the dense weights (attention projections, shared experts, dense FFNs, the router and expert latents) once per token, at 8 bits. `NEMOCHONK_DENSE4=1` adds a 4-bit copy of most of them for decode, while prompts are still read at 8 bits. It uses 1.92 GB more memory. Measured on 0.1.9 with the engine test tool:
+
+| Context | 0 drafts | 2 drafts | 3 drafts |
+| ---: | ---: | ---: | ---: |
+| 128 | 35.6 → 46.2 | 53.7 → 63.6 | |
+| 1,024 | 35.5 → 46.0 | 54.9 → 63.4 | |
+| 4,096 | 34.9 → 45.2 | 49.7 → 58.6 | |
+| 12,000 | 34.8 → 45.1 | 61.9 → 70.1 | 62.9 → 72.0 |
+
+Tokens/s, 8-bit → 4-bit.
+
+It costs some accuracy. With the 4-bit values used everywhere, prompts included, the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits the output projections alone made perplexity about 50% worse, and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality.
 
 ## Limits
 

@@ -45,7 +45,7 @@ DEV float clamp_relu2(float a) { const float q = expf(-fmaxf(a, 0.f) * .125f), h
 
 // An int8 matrix: rows of K weights `stride` bytes apart, one bf16 scale per 32 weights. Scales are grouped by 32 rows so that a
 // tile reads them at once: [row / 32][K block][slot(row % 32)], even rows first.
-struct Lin { const u8 *w; const u16 *sc; int N, K, stride; };
+struct Lin { const u8 *w; const u16 *sc; int N, K, stride; const u8 *w4{}; const u16 *sc4{}; int stride4{}; };   // w4: optional 4-bit copy (k_requant4) for small batches
 DEV int slot_of(int r) { return (r & 1) * 16 + (r >> 1); }
 
 // bf16 source rows -> Lin rows from `row0`; each source column is first scaled by `col` (a folded norm weight) if given.
@@ -66,8 +66,9 @@ template <int B, int F32> DEV void stage(float *lds, const void *x, i64 xs, cons
     *(f4 *)(lds + t * 32 * PAD + (v >> 3) * PAD + (v & 7) * 4) = f;
   }
 }
-// NORM divides x by its RMS first; ACT applies the clamped squared ReLU to the output.
-template <int B, int F32, int NORM, int ACT> KERNEL(256) k_matvec(const void *x, int xs, Lin m, void *out, int os, int out32, int T, float eps) {
+DEV float sn(u32 w, int bit) { return (float)((int)(w << (28 - bit)) >> 28); }   // signed nibble at `bit`
+// NORM divides x by its RMS first; ACT applies the clamped squared ReLU to the output. W4 reads the 4-bit copy.
+template <int B, int F32, int NORM, int ACT, int W4 = 0> KERNEL(256) k_matvec(const void *x, int xs, Lin m, void *out, int os, int out32, int T, float eps) {
   constexpr int R = 4; __shared__ float lds[B * 32 * PAD];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row0 = (blockIdx.x * 8 + wave) * R, K = m.K;
   int tok[B]; UNROLL for (int t = 0; t < B; t++) tok[t] = t < T ? t : T - 1;
@@ -76,12 +77,19 @@ template <int B, int F32, int NORM, int ACT> KERNEL(256) k_matvec(const void *x,
     stage<B, F32>(lds, x, xs, tok, K, col0); __syncthreads();
     const int c = col0 + lane * 32;
     if (c < K) {
-      uint4 q[R][2]; float scale[R]; const u16 *sc = m.sc + ((i64)blockIdx.x * (K / 32) + c / 32) * 32;
-      UNROLL for (int r = 0; r < R; r++) { const uint4 *p = (const uint4 *)(m.w + (i64)(row0 + r) * m.stride + c); q[r][0] = p[0]; q[r][1] = p[1]; scale[r] = bf(sc[slot_of(wave * R + r)]); }
+      uint4 q[R][2]; float scale[R]; const u16 *sc = (W4 ? m.sc4 : m.sc) + ((i64)blockIdx.x * (K / 32) + c / 32) * 32;
+      UNROLL for (int r = 0; r < R; r++) {
+        if (W4) q[r][0] = *(const uint4 *)(m.w4 + (i64)(row0 + r) * m.stride4 + c / 2);
+        else { const uint4 *p = (const uint4 *)(m.w + (i64)(row0 + r) * m.stride + c); q[r][0] = p[0]; q[r][1] = p[1]; }
+        scale[r] = bf(sc[slot_of(wave * R + r)]);
+      }
       float dot[R][B]; UNROLL for (int r = 0; r < R; r++) UNROLL for (int t = 0; t < B; t++) dot[r][t] = 0.f;
       UNROLL for (int g = 0; g < 8; g++) UNROLL for (int t = 0; t < B; t++) {
         const f4 v = *(const f4 *)(lds + t * 32 * PAD + lane * PAD + g * 4); if (NORM) ss[t] += dot4(v, v);
-        UNROLL for (int r = 0; r < R; r++) { const u32 p = ((const u32 *)&q[r][g >> 2])[g & 3]; dot[r][t] += sb(p, 0) * v.x; dot[r][t] += sb(p, 1) * v.y; dot[r][t] += sb(p, 2) * v.z; dot[r][t] += sb(p, 3) * v.w; }
+        if (W4) {   // weights 4g..4g+3: word g / 2, nibbles from bit 16 (g & 1)
+          const int b = (g & 1) * 16;
+          UNROLL for (int r = 0; r < R; r++) { const u32 p = ((const u32 *)&q[r][0])[g >> 1]; dot[r][t] += sn(p, b) * v.x + sn(p, b + 4) * v.y + sn(p, b + 8) * v.z + sn(p, b + 12) * v.w; }
+        } else UNROLL for (int r = 0; r < R; r++) { const u32 p = ((const u32 *)&q[r][g >> 2])[g & 3]; dot[r][t] += sb(p, 0) * v.x; dot[r][t] += sb(p, 1) * v.y; dot[r][t] += sb(p, 2) * v.z; dot[r][t] += sb(p, 3) * v.w; }
       }
       UNROLL for (int r = 0; r < R; r++) UNROLL for (int t = 0; t < B; t++) sum[r][t] += scale[r] * dot[r][t];
     }
@@ -98,7 +106,6 @@ template <int B, int F32, int NORM, int ACT> KERNEL(256) k_matvec(const void *x,
 
 // ---- The drafter's output head at 4 bits. A draft only proposes (the target verifies it over the int8 head), so it reads half
 // the bytes: a Lin with two weights a byte (low nibble first) and scale = max / 7, made from the int8 head at load. ----
-DEV float sn(u32 w, int bit) { return (float)((int)(w << (28 - bit)) >> 28); }   // signed nibble at `bit`
 KERNEL(256) k_requant4(Lin m, u8 *w, u16 *sc, int stride) {   // grid (rows, K / 256): a wave per block of 32
   const int lane = threadIdx.x & 31, kb = blockIdx.y * 8 + (threadIdx.x >> 5), row = blockIdx.x, c = kb * 32 + lane;
   const i64 at = ((i64)(row / 32) * (m.K / 32) + kb) * 32 + slot_of(row & 31);
@@ -106,6 +113,28 @@ KERNEL(256) k_requant4(Lin m, u8 *w, u16 *sc, int stride) {   // grid (rows, K /
   const u16 s = to_bf(wave_max(fabsf(v)) / 7.f); const float f = bf(s); const int x = f > 0.f ? (int)fminf(fmaxf(rintf(v / f), -7.f), 7.f) : 0;
   const int odd = __shfl_down(x, 1); if (!(lane & 1)) w[(i64)row * stride + c / 2] = (u8)((x & 15) | (odd & 15) << 4);
   if (lane == 0) sc[at] = s;
+}
+// k_requant4 with a searched scale: levels -8..7 with the block's largest weight on the -8 side, as Q4_0, and of 11 candidate
+// scales the least-squares one with the smallest error.
+KERNEL(256) k_requant4q(Lin m, u8 *w, u16 *sc, int stride) {   // grid (rows, K / 256): a wave per block of 32
+  const int lane = threadIdx.x & 31, kb = blockIdx.y * 8 + (threadIdx.x >> 5), row = blockIdx.x, c = kb * 32 + lane;
+  const i64 at = ((i64)(row / 32) * (m.K / 32) + kb) * 32 + slot_of(row & 31);
+  const float v = (float)(signed char)m.w[(i64)row * m.stride + c] * bf(m.sc[at]), a = fabsf(v), mx = wave_max(a);
+  const float mv = __shfl(v, __ffs((u32)__ballot(a == mx)) - 1); float best = 0.f, err = INFINITY;
+  if (mx > 0.f) for (int k = 0; k < 11; k++) {
+    const float s = -mv / (8.5f - 0.25f * k), n = fminf(fmaxf(rintf(v / s), -8.f), 7.f), nn = wave_sum(n * n), st = nn > 0.f ? wave_sum(v * n) / nn : s;
+    const float d = v - st * n, e = wave_sum(d * d); if (e < err) { err = e; best = st; }
+  }
+  const u16 s = to_bf(best); const float f = bf(s); const int x = f != 0.f ? (int)fminf(fmaxf(rintf(v / f), -8.f), 7.f) : 0;
+  const int odd = __shfl_down(x, 1); if (!(lane & 1)) w[(i64)row * stride + c / 2] = (u8)((x & 15) | (odd & 15) << 4);
+  if (lane == 0) sc[at] = s;
+}
+// Writes a 4-bit copy's values back into its int8 Lin exactly (16 n with scale / 16), so every path computes with them.
+KERNEL(256) k_expand4(Lin m) {   // grid (rows, K / 256)
+  const int lane = threadIdx.x & 31, kb = blockIdx.y * 8 + (threadIdx.x >> 5), row = blockIdx.x, c = kb * 32 + lane;
+  const i64 at = ((i64)(row / 32) * (m.K / 32) + kb) * 32 + slot_of(row & 31);
+  const int n = (int)(sn(m.w4[(i64)row * m.stride4 + c / 2], (c & 1) * 4)); ((u8 *)m.w)[(i64)row * m.stride + c] = (u8)(16 * n);
+  if (lane == 0) ((u16 *)m.sc)[at] = to_bf(bf(m.sc4[at]) / 16.f);
 }
 // out = W x for one bf16 token, as k_matvec<1, 0, 0, 0> with out32.
 KERNEL(256) k_matvec4(const u16 *x, Lin m, float *out) {

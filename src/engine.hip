@@ -97,6 +97,7 @@ struct Engine::Impl {
   float *S{}; u16 *A{}, *B{}, *F{}, *U0{}, *U1{}, *H{}, *G{}, *O{}, *W{}, *M{}, *MH{}; float *G32{}, *AO{}, *qs{}, *hs{}, *y{}, *r{}, *wt{}, *scores{}, *probs{}, *qw{}, *logits{};
   u8 *qx{}, *h8{}, *qi{}; int *ids{}, *idx{}, *cnt{}, *gcount{}, *gstart{}, *glist{}, *gn{}; int4 *gblocks{};
   int *pid{}, *vid{}; float *host_logits{}; std::byte *staging{};
+  int dense4{!std::getenv("NEMOCHONK_DENSE4") ? 0 : std::string(std::getenv("NEMOCHONK_DENSE4")) == "sim" ? 2 : 1};
   bool profile{std::getenv("NEMOCHONK_PROFILE") != nullptr}; std::map<std::string, std::pair<double, int>> times; std::chrono::steady_clock::time_point last;
 
   template <class T> T *Device(std::size_t n) { void *p{}; Check(hipMalloc(&p, n * sizeof(T)), "device memory"); device.push_back(p); bytes += n * sizeof(T); return static_cast<T *>(p); }
@@ -123,7 +124,18 @@ struct Engine::Impl {
       }
       row0 += p.rows;
     }
-    return {w, sc, N, K, stride};
+    Lin m{w, sc, N, K, stride};
+    // NEMOCHONK_DENSE4=1: a 4-bit copy for small batches (decode), of the groups that tolerate it; the attention output
+    // projections and the head do not. "sim" writes the 4-bit values back into the int8 weights instead, for quality checks.
+    bool pick = false; for (const char *g : {"wo_gate", "indexer", "shared_experts", "ffn.ffn", "routed_expert_up", "routed_expert_down"})
+      for (const auto &p : parts) pick |= p.name.find(g) != std::string::npos;
+    if (dense4 && pick) {
+      const int s4 = K / 2 + ROW_GAP; u8 *w4 = Device<u8>((std::size_t)N * s4); u16 *sc4 = Device<u16>(ns);
+      k_requant4q<<<dim3(N, K / 256), 256, 0, q>>>(m, w4, sc4, s4); m.w4 = w4; m.sc4 = sc4; m.stride4 = s4;
+      if (dense4 == 2) { k_expand4<<<dim3(N, K / 256), 256, 0, q>>>(m); m.w4 = nullptr; m.sc4 = nullptr; m.stride4 = 0; }
+      Sync();
+    }
+    return m;
   }
   void LoadExperts(const Files &f, const std::string &l, Moe &m) {
     constexpr int G = 64;   // experts per staging round
@@ -209,16 +221,16 @@ struct Engine::Impl {
   template <int F32, int NORM, int ACT> void Mat(const Lin &m, const void *x, int xs, void *out, int os, bool out32, int T) {
     const int g = m.N / 32;
     switch (T) {
-      case 1: k_matvec<1, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      case 2: k_matvec<2, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      case 3: k_matvec<3, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      case 4: k_matvec<4, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
+      case 1: if (m.w4) k_matvec<1, F32, NORM, ACT, 1><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); else k_matvec<1, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
+      case 2: if (m.w4) k_matvec<2, F32, NORM, ACT, 1><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); else k_matvec<2, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
+      case 3: if (m.w4) k_matvec<3, F32, NORM, ACT, 1><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); else k_matvec<3, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
+      case 4: if (m.w4) k_matvec<4, F32, NORM, ACT, 1><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); else k_matvec<4, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
       default:
         k_quant<F32><<<T, 256, 0, q>>>(x, xs, m.K, qx, qs, 0, NORM, EPS);
         k_gemm<ACT><<<dim3((m.N + GBM - 1) / GBM, (T + GBN - 1) / GBN), 256, 0, q>>>(qx, qs, m, out, os, out32, T);
     }
   }
-  static Lin Rows(Lin m, int first, int n) { m.w += (i64)first * m.stride; m.sc += (i64)first * m.K / 32; m.N = n; return m; }   // first: a multiple of 32
+  static Lin Rows(Lin m, int first, int n) { m.w += (i64)first * m.stride; m.sc += (i64)first * m.K / 32; if (m.w4) { m.w4 += (i64)first * m.stride4; m.sc4 += (i64)first * m.K / 32; } m.N = n; return m; }   // first: a multiple of 32
   void Residual(const u16 *u0, const u16 *u1, const Write &w, const Read &a, const Read &b, int T) { k_residual<<<T, 256, 0, q>>>(S, u0, u1, w, a, b, EPS); Mark("residual"); }
 
   void RunGdp(const Gdp &g, Session &s, int i, int T, int p0) {
