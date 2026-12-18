@@ -1,0 +1,86 @@
+# nemochonk-gufo-extension
+
+This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). It serves Mistral's [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one AMD Strix Halo GPU (gfx1151), and uses the model's own MTP layer to draft tokens.
+
+It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
+
+**Status:** 0.1.0, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+
+## Numbers
+
+All numbers come from the engine test tool (`tests/oracle.cpp`), not gufo's HTTP API. They are greedy, for one sequence at a time, on the machine above.
+
+Decode speed in tokens/s, by prompt length and by number of drafted tokens:
+
+| Prompt tokens | 0 drafts | 1 draft | 2 drafts (default) | 3 drafts |
+| --- | --- | --- | --- | --- |
+| 128 | 34.8 | 47.5 | **48.6** | 46.9 |
+| 1,024 | 32.2 | 44.2 | **45.3** | 42.2 |
+| 4,096 | 29.2 | 40.0 | **40.9** | 38.3 |
+| 12,000 | 29.1 | 45.1 | **50.9** | 50.3 |
+
+Prefill (time to read the prompt):
+
+| Prompt tokens | Time | Tokens/s |
+| --- | --- | --- |
+| 1,024 | 1.5 s | 667 |
+| 4,096 | 5.8 s | 707 |
+| 12,000 | 17.7 s | 678 |
+
+**Through `gufo serve`:** a 40,227-token prompt read at 645.5 tokens/s, so the first token came after 62.4 s. Decode then ran at 44.1 tokens/s with 2 drafts. Of 1,808 drafted tokens, 1,280 were accepted (71%).
+
+**Memory:** 56,973 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1`.
+
+## Correctness
+
+I compared it with a bf16 vLLM run of the same weights (Mistral's vLLM with ROCm patches) on 4 prompts of 5 to 4,651 tokens:
+
+- **Greedy text:** the first 16 generated tokens match on all 4 prompts.
+- **Perplexity:** within -1.58% to +0.73% of vLLM's.
+- **Top choice:** the same at 95.9% to 100% of positions (4,459 of 4,651 on the longest prompt).
+
+**Drafting:** with 1, 2 or 3 drafts, the 64 generated tokens match the undrafted run on every prompt (12 of 12 runs).
+
+## Build
+
+Configure gufo with the extension folder, then build gufo:
+
+```sh
+cmake -S gufo -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DGPU_TARGETS=gfx1151 \
+  -DGUFO_EXTENSIONS="qwen;nemochonk" -DGUFO_EXTENSION_DIRS=/path/to/nemochonk-gufo-extension
+ninja -C build gufo
+```
+
+## Run
+
+```sh
+build/gufo serve llm --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --context 65536 --sessions 1 --speculative mtp
+```
+
+The default is 2 drafts per step, the fastest setting in the table above. The MTP layer was trained for 3.
+
+## Limits
+
+- **gfx1151 only.** The kernels use RDNA 3.5 WMMA instructions and were written for this chip.
+- **One request at a time.** Only `--sessions 1` was measured. More sessions are untested.
+- **Reasoning is always on.** The model knows three efforts: low, high and max. A request that turns reasoning off gets low, and a request that doesn't set it gets high (the model card's default).
+- **Tool calls** use the model's own format, but they haven't been tested end to end.
+- **Long prompts are slow to the first token.** Prefill runs at about 650-700 tokens/s, so a 40,000-token prompt waits about a minute.
+- **The weights are a preview.** Their licence is Mistral's; see the model card.
+
+## Tests
+
+- `tests/text_test.cpp`: checks the chat format and tokenizer against token ids that `mistral_common` produced.
+- `tests/oracle.cpp` with `tests/build_oracle.sh`: engine checks and the benchmark above. This needs a gufo checkout and its build tree next to this folder.
+
+## Licence
+
+MIT. Parts come from other MIT projects:
+
+- **Kernel layouts:** follow gufo's own kernels (gufo contributors).
+- **JSON and pre-tokenizer code:** from [inkling2-gufo](https://github.com/headbouyJB/inkling2-gufo).
+- **Prompt-cache adapter:** follows [mimo-v26-gufo-extension](https://github.com/felladrin/mimo-v26-gufo-extension).
+
+Their licences are in `LICENSE` and `third_party/`.
