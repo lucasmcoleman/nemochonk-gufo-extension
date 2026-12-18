@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.7, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.8, experimental. It handles text, plus tool calls in the model's own format (these need a small gufo patch, see Build). It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
 
 ## Numbers
 
@@ -31,7 +31,7 @@ Prefill (time to read the prompt):
 
 **Memory:** 57,437 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1`, and 59,589 MiB with `--context 262144` (measured on 0.1.5).
 
-**Long context (0.1.7, `--context 262144`):** asked for three bins hidden at 10%, 50% and 90% of an inventory, the model found all three in a 126,047-token prompt and in a 243,047-token prompt. The first token came after 111.9 s (1,128.2 tokens/s) and 242.7 s (1,001.6 tokens/s). Decode ran at 54.8 and 46.6 tokens/s. 0.1.6 took 143.7 s and 567.7 s for the same prompts.
+**Long context (0.1.8, `--context 262144`):** asked for three bins hidden at 10%, 50% and 90% of an inventory, the model found all three in a 126,047-token prompt and in a 243,047-token prompt. The first token came after 110.1 s (1,145.7 tokens/s) and 236.8 s (1,026.7 tokens/s). Decode ran at 57.7 and 52.7 tokens/s. 0.1.6 took 143.7 s and 567.7 s to the first token for the same prompts.
 
 ## Correctness
 
@@ -70,7 +70,7 @@ The default is 2 drafts per step, the fastest setting in the table above up to 4
 - **One request at a time.** Only `--sessions 1` was measured. More sessions are untested.
 - **Reasoning is always on.** The model knows three efforts: low, high and max. A request that turns reasoning off gets low, and a request that doesn't set it gets high (the model card's default).
 - **Tool calls need a gufo patch.** gufo refuses a tool format without a closing marker, and NemoChonk's calls have none: `[TOOL_CALLS]name[ARGS]{...}` ends with its JSON object. `patches/gufo-tool-calls-without-close.patch` (made against gufo `4b866ba6`) accepts such a format and adds a check to gufo's `json_constraint_test`. The same change is proposed upstream in [gufo#2141](https://github.com/gufo-org/gufo/pull/2141); once it merges, the patch step goes away. Tested through `gufo serve` with one tool: the call, then the answer from the tool's result, streamed and not. Parallel calls are checked in the grammar test only.
-- **Long prompts take a while to the first token.** Prefill runs at about 1,240-1,310 tokens/s up to 12,000 tokens (0.1.5, table above) and about 1,000 tokens/s at 243,047 tokens (0.1.7). Through `gufo serve`, a 40,227-token prompt waited 33.8 s (0.1.5) and a 243,047-token prompt 242.7 s (0.1.7).
+- **Long prompts take a while to the first token.** Prefill runs at about 1,240-1,310 tokens/s up to 12,000 tokens (0.1.5, table above) and about 1,030 tokens/s at 243,047 tokens (0.1.8). Through `gufo serve`, a 40,227-token prompt waited 33.8 s (0.1.5) and a 243,047-token prompt 236.8 s (0.1.8).
 - **The weights are a preview.** Their licence is Mistral's; see the model card.
 
 ## Tests

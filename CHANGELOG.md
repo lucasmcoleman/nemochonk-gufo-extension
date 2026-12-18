@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8 (2026-12-18)
+
+- Decode slows less at long context. The attention key pick runs as one block per token, and decode has only 1 to 4 tokens, so it waited on memory. It now uses 1,024 threads with 4 loads in flight each and picks each radix byte with a block scan instead of a serial loop. It picks the same keys: the golden outputs are byte-identical, and a micro-benchmark matches entry for entry. One pick at 131,072 positions takes 0.145 ms instead of 0.476 ms. After a 131,072-token prompt, a decode step takes 30.63 ms instead of 32.91 ms without drafts, and 2 drafts give 59.0 tokens/s instead of 56.1. Through `gufo serve`, decode after 243,047 tokens runs at 52.7 tokens/s instead of 46.6, and the first token comes after 236.8 s instead of 242.7 s. Speed up to 12,000 tokens is unchanged.
+
 ## 0.1.7 (2026-12-18)
 
 - Long prompts read faster. The attention key pick (`k_mqa_pick`) now reads each token's scores in coalesced passes and places the chosen keys with wave ballots, where 0.1.6 had each thread walk its own slice. It picks the same keys: the golden outputs are byte-identical, and a micro-benchmark matches 0.1.6 entry for entry at 5,000 to 240,000 positions, ties included. At 243,047 tokens the first token comes after 242.7 s instead of 567.7 s; at 126,047 tokens, 111.9 s instead of 143.7 s. Speed up to 12,000 tokens is unchanged.

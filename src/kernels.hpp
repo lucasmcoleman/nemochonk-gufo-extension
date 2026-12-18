@@ -333,30 +333,55 @@ KERNEL(256) k_mqa_score(const u8 *ik, const float *is, const u8 *qi, const float
   }
 }
 // The SEL best keys of each token in position order (all of them if there are no more); ties go to the lower position.
-// A radix select finds the SEL-th key byte by byte, then the block walks the keys in position order, 256 at a time, and puts each
-// chosen key at (greater keys before it) + min(equal keys before it, need). Every pass reads the keys coalesced.
-KERNEL(256) k_mqa_pick(const float *scores, int stride, int p0, int *idx, int *count) {
-  __shared__ int hist[256], wg[8], we[8]; const i64 t = blockIdx.x; const int n = p0 + t + 1, tid = threadIdx.x, lane = tid & 31, w = tid >> 5; int *o = idx + t * SEL;
-  if (n <= SEL) { for (int j = tid; j < n; j += 256) o[j] = j; if (tid == 0) count[t] = n; return; }
+// A radix select finds the SEL-th key byte by byte: each pass histograms the keys that share the prefix so far, and a block
+// scan of the histogram picks the next byte. Then the block walks the keys in position order and puts each chosen key at
+// (greater keys before it) + min(equal keys before it, need). PICK threads each keep 4 loads in flight: one block per token
+// must cover up to the whole context, and in decode there are only 1 to 4 tokens.
+constexpr int PICK = 1024;
+KERNEL(PICK) k_mqa_pick(const float *scores, int stride, int p0, int *idx, int *count) {
+  constexpr int NW = PICK / 32, U = 4;
+  __shared__ int hist[256], sfx[257], wt[NW], dec[2];
+  const i64 t = blockIdx.x; const int n = p0 + t + 1, tid = threadIdx.x, lane = tid & 31, w = tid >> 5; int *o = idx + t * SEL;
+  if (n <= SEL) { for (int j = tid; j < n; j += PICK) o[j] = j; if (tid == 0) count[t] = n; return; }
   const float *s = scores + t * stride; const auto key = [&](int j) { const u32 u = __float_as_uint(s[j]); return u ^ ((u32)((int)u >> 31) | 0x80000000u); };   // sorts as the floats do
   u32 prefix = 0; int need = SEL;   // keys still to take among those that share the prefix
   for (int shift = 24; shift >= 0; shift -= 8) {
-    hist[tid] = 0; __syncthreads();
+    if (tid < 256) hist[tid] = 0;
+    __syncthreads();
     const u32 hi = shift == 24 ? 0u : ~0u << (shift + 8);
-    for (int j = tid; j < n; j += 256) { const u32 u = key(j); if ((u & hi) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1); }
+    for (int base = 0; base < n; base += PICK * U) {
+      u32 u[U]; UNROLL for (int k = 0; k < U; k++) { const int j = base + k * PICK + tid; u[k] = j < n ? key(j) : 0u; }
+      UNROLL for (int k = 0; k < U; k++) { const int j = base + k * PICK + tid; if (j < n && (u[k] & hi) == prefix) atomicAdd(&hist[(u[k] >> shift) & 255], 1); }
+    }
     __syncthreads();
-    int b = 255; while (b > 0 && hist[b] < need) need -= hist[b--]; prefix |= (u32)b << shift; __syncthreads();
+    if (tid < 256) {   // sfx[b] = hist[b] + ... + hist[255]; thread i scans bin 255 - i
+      int v = hist[255 - tid]; UNROLL for (int d = 1; d < 32; d <<= 1) { const int x = __shfl_up(v, d); if (lane >= d) v += x; }
+      if (lane == 31) wt[w] = v;
+      sfx[255 - tid] = v;
+    }
+    if (tid == 0) sfx[256] = 0;
+    __syncthreads();
+    int add = 0; if (tid < 256) for (int i = 0; i < w; i++) add += wt[i];
+    __syncthreads();
+    if (tid < 256) sfx[255 - tid] += add;
+    __syncthreads();
+    // The byte is the highest bin whose suffix still holds `need` keys (bin 0 if none does).
+    if (tid < 256 && (tid == 0 || sfx[tid] >= need) && sfx[tid + 1] < need) { dec[0] = tid; dec[1] = need - sfx[tid + 1]; }
+    __syncthreads();
+    prefix |= (u32)dec[0] << shift; need = dec[1];
+    __syncthreads();
   }
-  int gbase = 0, ebase = 0; const u32 below = (1u << lane) - 1;
-  for (int base = 0; base < n; base += 256) {
-    const int j = base + tid; const u32 u = j < n ? key(j) : 0u; const bool G = j < n && u > prefix, E = j < n && u == prefix;
-    const u32 bg = (u32)__ballot(G), be = (u32)__ballot(E);
-    if (lane == 0) { wg[w] = __popc(bg); we[w] = __popc(be); }
+  int gbase = 0, ebase = 0;
+  for (int base = 0; base < n; base += PICK * U) {
+    const int j0 = base + tid * U; u32 u[U]; int ge = 0;   // greater keys in the low 16 bits, equal keys in the high
+    UNROLL for (int k = 0; k < U; k++) { const int j = j0 + k; u[k] = j < n ? key(j) : 0u; if (j < n) ge += u[k] > prefix ? 1 : u[k] == prefix ? 0x10000 : 0; }
+    int v = ge; UNROLL for (int d = 1; d < 32; d <<= 1) { const int x = __shfl_up(v, d); if (lane >= d) v += x; }
+    if (lane == 31) wt[w] = v;
     __syncthreads();
-    int g = gbase + __popc(bg & below), e = ebase + __popc(be & below), gt = 0, et = 0;
-    UNROLL for (int i = 0; i < 8; i++) { if (i < w) { g += wg[i]; e += we[i]; } gt += wg[i]; et += we[i]; }
-    if (G) o[g + min(e, need)] = j; else if (E && e < need) o[g + e] = j;
-    gbase += gt; ebase += et; __syncthreads();
+    int before = v - ge, tot = 0; UNROLL for (int i = 0; i < NW; i++) { if (i < w) before += wt[i]; tot += wt[i]; }
+    int g = gbase + (before & 0xffff), e = ebase + (before >> 16);
+    UNROLL for (int k = 0; k < U; k++) { const int j = j0 + k; if (j < n) { if (u[k] > prefix) o[g++ + min(e, need)] = j; else if (u[k] == prefix) { if (e < need) o[g + e] = j; e++; } } }
+    gbase += tot & 0xffff; ebase += tot >> 16; __syncthreads();
   }
   if (tid == 0) count[t] = SEL;
 }

@@ -232,7 +232,7 @@ struct Engine::Impl {
     Mat<0, 0, 0>(select ? a.proj : Rows(a.proj, 0, PIQ), A, D, G32, PN, true, T); StoreKeys(a, kv, ik, is, T, p0, select); Mark("mqa in");
     for (int o = 0; o < T; o += SUB) {
       const int n = std::min(SUB, T - o), p = p0 + o, keys = p + n;
-      if (select) { k_mqa_score<<<dim3((keys + KEYS - 1) / KEYS, (n + 3) / 4), 256, 0, q>>>(ik, is, qi + (i64)o * IH * ID, qw + o * IH, scores, keys, p, n); Mark("mqa score"); k_mqa_pick<<<n, 256, 0, q>>>(scores, keys, p, idx, cnt); Mark("mqa pick"); }
+      if (select) { k_mqa_score<<<dim3((keys + KEYS - 1) / KEYS, (n + 3) / 4), 256, 0, q>>>(ik, is, qi + (i64)o * IH * ID, qw + o * IH, scores, keys, p, n); Mark("mqa score"); k_mqa_pick<<<n, PICK, 0, q>>>(scores, keys, p, idx, cnt); Mark("mqa pick"); }
       if (n <= MAXROWS) {   // probs holds the partials: MAXROWS * MAX_SPLITS * PART floats
         k_mqa_part<<<dim3((std::min(SEL, keys) + SPLIT - 1) / SPLIT, n), 256, 0, q>>>(G32 + (i64)o * PN, kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs);
         k_mqa_merge<<<n, 256, 0, q>>>(probs, select ? cnt : nullptr, p, AO + (i64)o * QH * HD); Mark("mqa attend");
