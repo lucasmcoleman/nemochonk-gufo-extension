@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Long context is measured: with `--context 262144` (59,589 MiB of GTT), a needle test finds all three needles at 126,047 and 243,047 tokens. The first token takes 143.7 s and 567.7 s.
 - The tool-call patch is proposed upstream as [gufo#2141](https://github.com/gufo-org/gufo/pull/2141). The shipped patch now matches it (its test is wrapped to gufo's 80 columns; the fix itself is unchanged).
 
 ## 0.1.6 (2026-12-18)

@@ -29,7 +29,9 @@ Prefill (time to read the prompt):
 
 **Through `gufo serve` (0.1.5):** a 40,227-token prompt read at 1,194.6 tokens/s, so the first token came after 33.8 s. Decode then ran at 54.7 tokens/s with 2 drafts. Of 1,650 drafted tokens, 1,220 were accepted (74%). A 30,641-token prompt read at 1,233.5 tokens/s (first token after 24.9 s).
 
-**Memory:** 57,437 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1` (measured on 0.1.5).
+**Memory:** 57,437 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1`, and 59,589 MiB with `--context 262144` (measured on 0.1.5).
+
+**Long context (0.1.5, `--context 262144`):** asked for three bins hidden at 10%, 50% and 90% of an inventory, the model found all three in a 126,047-token prompt and in a 243,047-token prompt. Reading gets slower as the prompt grows: the first token came after 143.7 s (877.7 tokens/s) and 567.7 s (428.2 tokens/s). Decode ran at 54.6 and 47.7 tokens/s.
 
 ## Correctness
 
@@ -68,7 +70,7 @@ The default is 2 drafts per step, the fastest setting in the table above up to 4
 - **One request at a time.** Only `--sessions 1` was measured. More sessions are untested.
 - **Reasoning is always on.** The model knows three efforts: low, high and max. A request that turns reasoning off gets low, and a request that doesn't set it gets high (the model card's default).
 - **Tool calls need a gufo patch.** gufo refuses a tool format without a closing marker, and NemoChonk's calls have none: `[TOOL_CALLS]name[ARGS]{...}` ends with its JSON object. `patches/gufo-tool-calls-without-close.patch` (made against gufo `4b866ba6`) accepts such a format and adds a check to gufo's `json_constraint_test`. The same change is proposed upstream in [gufo#2141](https://github.com/gufo-org/gufo/pull/2141); once it merges, the patch step goes away. Tested through `gufo serve` with one tool: the call, then the answer from the tool's result, streamed and not. Parallel calls are checked in the grammar test only.
-- **Long prompts take a while to the first token.** Prefill runs at about 1,240-1,310 tokens/s (0.1.5, table above). Through `gufo serve`, a 40,227-token prompt waited 33.8 s.
+- **Long prompts take a while to the first token.** Prefill runs at about 1,240-1,310 tokens/s up to 12,000 tokens (0.1.5, table above) and slows with length. Through `gufo serve`, a 40,227-token prompt waited 33.8 s and a 243,047-token prompt 567.7 s.
 - **The weights are a preview.** Their licence is Mistral's; see the model card.
 
 ## Tests
