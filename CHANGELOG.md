@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 (2026-12-17)
+
+- **Faster prefill attention:** a token's selected keys now go through LDS in coalesced stages of 256 keys x 64 dims, and its values 64 keys at a time with their probabilities, so the block's 8 waves share them instead of each reading them from memory. Every dot product and sum keeps its order. 256 tokens against 2,048 selected keys out of 8,192 went from 5.95 to 2.18 ms (micro-benchmark), and attention's share of an 8,192-token prompt dropped from 2,451 to 1,075 ms.
+- **Wave reductions** (`wave_sum`, `wave_max`) use DPP and `permlanex16` instead of `__shfl_xor`, which went through the LDS unit: the same butterfly, so the same sums. The Gated DeltaProduct scan, which reduces 36 times per token, got 27% faster.
+- Prompts are read 6-16% faster than 0.1.4 at 1,024-12,000 tokens (1,263 instead of 1,092 tokens/s at 12,000). Every output is bit for bit as before, and decode is unchanged.
+
 ## 0.1.4 (2026-12-17)
 
 - **Faster prefill, MoE experts:** the routed experts' GEMMs for prompt passes now run 256 rows per block of 8 waves and share the pairs' activations through LDS, double buffered. Each block decodes its FP4 weights to int8 once into LDS, and keeps the scales there as floats, instead of each half-wave decoding the same weights. The down projection went from 17.3 to 7.7 ms per 2,048-token pass, and the up projection from 10.0 to 8.2 ms.

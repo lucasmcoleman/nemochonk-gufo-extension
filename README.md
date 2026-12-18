@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.4, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.5, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
 
 ## Numbers
 
@@ -14,18 +14,18 @@ Decode speed in tokens/s, by prompt length and by number of drafted tokens:
 
 | Prompt tokens | 0 drafts | 1 draft | 2 drafts (default) | 3 drafts |
 | --- | --- | --- | --- | --- |
-| 128 | 35.6 | 50.8 | **53.7** | 52.3 |
-| 1,024 | 35.5 | 49.6 | **54.9** | 51.1 |
-| 4,096 | 34.7 | 49.7 | **49.4** | 46.5 |
-| 12,000 | 34.5 | 53.6 | **61.4** | 62.4 |
+| 128 | 35.4 | 50.7 | **53.7** | 52.6 |
+| 1,024 | 35.4 | 49.5 | **55.0** | 50.9 |
+| 4,096 | 34.6 | 49.7 | **49.5** | 46.8 |
+| 12,000 | 34.4 | 53.4 | **61.5** | 62.6 |
 
 Prefill (time to read the prompt):
 
 | Prompt tokens | Time | Tokens/s |
 | --- | --- | --- |
-| 1,024 | 0.9 s | 1,176 |
-| 4,096 | 3.5 s | 1,160 |
-| 12,000 | 11.0 s | 1,092 |
+| 1,024 | 0.8 s | 1,243 |
+| 4,096 | 3.1 s | 1,313 |
+| 12,000 | 9.5 s | 1,263 |
 
 **Through `gufo serve` (0.1.0):** a 40,227-token prompt read at 645.5 tokens/s, so the first token came after 62.4 s. Decode then ran at 44.1 tokens/s with 2 drafts. Of 1,808 drafted tokens, 1,280 were accepted (71%).
 
@@ -33,7 +33,7 @@ Prefill (time to read the prompt):
 
 ## Correctness
 
-I compared 0.1.0 with a bf16 vLLM run of the same weights (Mistral's vLLM with ROCm patches) on 4 prompts of 5 to 4,651 tokens. Later releases give the same answers on these prompts: 0.1.1 matches 0.1.0's greedy text, top choices and perplexity (to 4 decimals), and 0.1.1 to 0.1.4 give bit-for-bit identical outputs.
+I compared 0.1.0 with a bf16 vLLM run of the same weights (Mistral's vLLM with ROCm patches) on 4 prompts of 5 to 4,651 tokens. Later releases give the same answers on these prompts: 0.1.1 matches 0.1.0's greedy text, top choices and perplexity (to 4 decimals), and 0.1.1 to 0.1.5 give bit-for-bit identical outputs.
 
 - **Greedy text:** the first 16 generated tokens match on all 4 prompts.
 - **Perplexity:** within -1.58% to +0.73% of vLLM's.
@@ -59,7 +59,7 @@ build/gufo serve llm --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --context 65536 --sessions 1 --speculative mtp
 ```
 
-The default is 2 drafts per step, the fastest setting in the table above up to 4,096 tokens of context. At 12,000, 3 drafts is 1.6% faster (62.4 against 61.4 tokens/s). The MTP layer was trained for 3.
+The default is 2 drafts per step, the fastest setting in the table above up to 4,096 tokens of context. At 12,000, 3 drafts is 1.8% faster (62.6 against 61.5 tokens/s). The MTP layer was trained for 3.
 
 ## Limits
 
@@ -67,7 +67,7 @@ The default is 2 drafts per step, the fastest setting in the table above up to 4
 - **One request at a time.** Only `--sessions 1` was measured. More sessions are untested.
 - **Reasoning is always on.** The model knows three efforts: low, high and max. A request that turns reasoning off gets low, and a request that doesn't set it gets high (the model card's default).
 - **Tool calls** use the model's own format, but they haven't been tested end to end.
-- **Long prompts take a while to the first token.** Prefill runs at about 1,090-1,180 tokens/s (0.1.4, table above), so a 40,000-token prompt waits about 37 s. That is estimated from the 12,000-token rate, not measured through `gufo serve`.
+- **Long prompts take a while to the first token.** Prefill runs at about 1,240-1,310 tokens/s (0.1.5, table above), so a 40,000-token prompt waits about 32 s. That is estimated from the 12,000-token rate, not measured through `gufo serve`.
 - **The weights are a preview.** Their licence is Mistral's; see the model card.
 
 ## Tests

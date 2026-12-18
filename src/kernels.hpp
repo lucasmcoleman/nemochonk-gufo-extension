@@ -31,8 +31,15 @@ DEV f4 bf4(const u16 *p) { const uint2 v = *(const uint2 *)p; return f4{f_of(v.x
 DEV void put_bf4(u16 *p, f4 v) { *(uint2 *)p = uint2{(u32)to_bf(v.x) | (u32)to_bf(v.y) << 16, (u32)to_bf(v.z) | (u32)to_bf(v.w) << 16}; }
 DEV float sb(u32 w, int i) { return (float)((int)(w << (24 - 8 * i)) >> 24); }   // signed byte i
 DEV float dot4(f4 a, f4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
-DEV float wave_sum(float v) { UNROLL for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o); return v; }
-DEV float wave_max(float v) { UNROLL for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o)); return v; }
+// v of lane ^ O (wave32, every lane active): permlanex16 swaps the two rows of 16, DPP row_xmask xors within a row. The same
+// butterfly as __shfl_xor, without its trips through the LDS unit.
+template <int O> DEV float lane_xor(float v) {
+  const int i = __float_as_int(v);
+  if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(i, i, 0x76543210u, 0xfedcba98u, false, false));
+  else return __int_as_float(__builtin_amdgcn_update_dpp(i, i, 0x160 | O, 0xf, 0xf, false));
+}
+DEV float wave_sum(float v) { v += lane_xor<16>(v); v += lane_xor<8>(v); v += lane_xor<4>(v); v += lane_xor<2>(v); v += lane_xor<1>(v); return v; }
+DEV float wave_max(float v) { v = fmaxf(v, lane_xor<16>(v)); v = fmaxf(v, lane_xor<8>(v)); v = fmaxf(v, lane_xor<4>(v)); v = fmaxf(v, lane_xor<2>(v)); return fmaxf(v, lane_xor<1>(v)); }
 DEV float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 DEV float clamp_relu2(float a) { const float q = expf(-fmaxf(a, 0.f) * .125f), h = 16.f * (1.f - q) / (1.f + q); return h * h; }   // (16 tanh(relu(a) / 16))^2
 
@@ -345,32 +352,56 @@ KERNEL(256) k_mqa_pick(const float *scores, int stride, int p0, int *idx, int *c
   for (int j = first; j < last; j++) { const u32 u = key(j); if (u > prefix) o[g++ + min(e, need)] = j; else if (u == prefix) { if (e < need) o[g + e] = j; e++; } }
   if (tid == 0) count[t] = SEL;
 }
-// One token per block. A lane scores 4 keys at a time for the 16 heads into `probs`, which then become the softmax's unnormalized
-// terms; a wave then sums the values of 2 heads.
+// One token per block. Keys and values go through LDS. Scoring takes 256 keys x 64 dims per stage, and a thread scores 4 keys for
+// 4 of the 16 heads into `probs`, which then become the softmax's unnormalized terms. The values go 64 keys at a time with their
+// probabilities, and each wave sums the values of 2 heads. Both prefetch the next stage into registers.
 KERNEL(256) k_mqa_attend(const float *P, const u16 *kv, const int *idx, const int *count, int p0, float *probs, float *out) {
-  __shared__ float q[QH * HD], red[8 * QH]; const i64 t = blockIdx.x; const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = count ? count[t] : p0 + t + 1;
+  constexpr int KB = 256, DS = 64, KR = DS / 8 + 1, NS = HD / DS, VB = 64;
+  __shared__ float q[QH * HD], red[8 * QH]; __shared__ uint4 buf[KB * KR];
+  static_assert(VB * HD / 8 + VB * QH / 4 <= KB * KR);   // uint4: VB value rows, then VB x QH probabilities
+  const i64 t = blockIdx.x; const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = count ? count[t] : p0 + t + 1;
   const int *list = idx ? idx + t * SEL : nullptr; float *pr = probs + t * SEL * QH; const float *qs = P + t * PN;
   UNROLL for (int i = tid * 4; i < QH * HD; i += 1024) *(f4 *)(q + i) = *(const f4 *)(qs + i);
-  __syncthreads();
-  const auto row = [&](int j) { return (i64)(list ? list[j] : j) * 2 * HD; }; const auto reduce = [&](float *v, auto op) { UNROLL for (int h = 0; h < QH; h++) { float m = v[h]; UNROLL for (int o = 16; o > 0; o >>= 1) m = op(m, __shfl_xor(m, o)); if (lane == 0) red[wave * QH + h] = m; } __syncthreads(); UNROLL for (int h = 0; h < QH; h++) { v[h] = red[h]; UNROLL for (int w = 1; w < 8; w++) v[h] = op(v[h], red[w * QH + h]); } __syncthreads(); };
-  float top[QH]; UNROLL for (int h = 0; h < QH; h++) top[h] = -INFINITY;
-  for (int j0 = tid * 4; j0 < n; j0 += 1024) {
-    float s[4][QH]; const u16 *k[4]; UNROLL for (int i = 0; i < 4; i++) { k[i] = kv + (j0 + i < n ? row(j0 + i) : 0); UNROLL for (int h = 0; h < QH; h++) s[i][h] = 0.f; }
-    for (int c = 0; c < HD; c += 8) {
-      f4 a[4][2]; UNROLL for (int i = 0; i < 4; i++) UNROLL for (int j = 0; j < 2; j++) a[i][j] = bf4(k[i] + c + 4 * j);
-      UNROLL for (int h = 0; h < QH; h++) UNROLL for (int j = 0; j < 2; j++) { const f4 b = *(const f4 *)(q + h * HD + c + 4 * j); UNROLL for (int i = 0; i < 4; i++) { s[i][h] += a[i][j].x * b.x; s[i][h] += a[i][j].y * b.y; s[i][h] += a[i][j].z * b.z; s[i][h] += a[i][j].w * b.w; } }
+  const auto row = [&](int j) { return (i64)(list ? list[j] : j) * 2 * HD; };
+  const auto reduce = [&](float *v, auto op) { UNROLL for (int h = 0; h < QH; h++) { float m = v[h]; UNROLL for (int o = 16; o > 0; o >>= 1) m = op(m, __shfl_xor(m, o)); if (lane == 0) red[wave * QH + h] = m; } __syncthreads(); UNROLL for (int h = 0; h < QH; h++) { v[h] = red[h]; UNROLL for (int w = 1; w < 8; w++) v[h] = op(v[h], red[w * QH + h]); } __syncthreads(); };
+  // scoring
+  const int kq = tid & 63, hq = tid >> 6, nst = (n + KB - 1) / KB * NS; const u16 *src[8]; uint4 pre[8];
+  const auto rows = [&](int j0) { UNROLL for (int m = 0; m < 8; m++) { const int key = j0 + (tid >> 3) + 32 * m; src[m] = kv + (key < n ? row(key) : 0) + (tid & 7) * 8; } };
+  const auto load = [&](int d0) { UNROLL for (int m = 0; m < 8; m++) pre[m] = *(const uint4 *)(src[m] + d0); };
+  float top4[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY}, s[4][4];
+  rows(0); load(0);
+  for (int st = 0; st < nst; st++) {
+    const int j0 = st / NS * KB, d0 = st % NS * DS;
+    __syncthreads(); UNROLL for (int m = 0; m < 8; m++) buf[((tid >> 3) + 32 * m) * KR + (tid & 7)] = pre[m]; __syncthreads();
+    if (st + 1 < nst) { if ((st + 1) % NS == 0) rows(j0 + KB); load((st + 1) % NS * DS); }
+    if (d0 == 0) UNROLL for (int i = 0; i < 4; i++) UNROLL for (int h = 0; h < 4; h++) s[i][h] = 0.f;
+    for (int c = 0; c < DS; c += 8) {
+      f4 a[4][2]; UNROLL for (int i = 0; i < 4; i++) { const u16 *kp = (const u16 *)&buf[(kq + 64 * i) * KR + c / 8]; a[i][0] = bf4(kp); a[i][1] = bf4(kp + 4); }
+      UNROLL for (int h = 0; h < 4; h++) UNROLL for (int j = 0; j < 2; j++) { const f4 b = *(const f4 *)(q + (4 * hq + h) * HD + d0 + c + 4 * j); UNROLL for (int i = 0; i < 4; i++) { s[i][h] += a[i][j].x * b.x; s[i][h] += a[i][j].y * b.y; s[i][h] += a[i][j].z * b.z; s[i][h] += a[i][j].w * b.w; } }
     }
-    UNROLL for (int i = 0; i < 4; i++) if (j0 + i < n) UNROLL for (int h = 0; h < QH; h += 4) { const f4 v = f4{s[i][h], s[i][h + 1], s[i][h + 2], s[i][h + 3]} * .0625f; *(f4 *)(pr + (j0 + i) * QH + h) = v; UNROLL for (int l = 0; l < 4; l++) top[h + l] = fmaxf(top[h + l], v[l]); }   // 256^-0.5
+    if (d0 == HD - DS) UNROLL for (int i = 0; i < 4; i++) { const int key = j0 + kq + 64 * i; if (key < n) { const f4 v = f4{s[i][0], s[i][1], s[i][2], s[i][3]} * .0625f; *(f4 *)(pr + key * QH + 4 * hq) = v; UNROLL for (int l = 0; l < 4; l++) top4[l] = fmaxf(top4[l], v[l]); } }   // 256^-0.5
   }
+  float top[QH]; UNROLL for (int h = 0; h < QH; h++) top[h] = h / 4 == hq ? top4[h % 4] : -INFINITY;
   __syncthreads(); reduce(top, [](float a, float b) { return fmaxf(a, b); });
   float sum[QH]; UNROLL for (int h = 0; h < QH; h++) sum[h] = 0.f;
   for (int j = tid; j < n; j += 256) UNROLL for (int h = 0; h < QH; h += 4) { f4 v = *(const f4 *)(pr + j * QH + h); UNROLL for (int l = 0; l < 4; l++) { v[l] = expf(v[l] - top[h + l]); sum[h + l] += v[l]; } *(f4 *)(pr + j * QH + h) = v; }
   __syncthreads(); reduce(sum, [](float a, float b) { return a + b; });
+  // values
   const int h0 = wave * 2; const float inv[2] = {1.f / sum[h0], 1.f / sum[h0 + 1]};
+  uint4 *Vs = buf; float *Ps = (float *)(buf + VB * HD / 8);   // VB rows of HD bf16 values, then VB x QH probabilities
+  const u16 *vsrc[8]; uint4 vpre[8]; f4 ppre;
+  const auto vrows = [&](int j0) { UNROLL for (int m = 0; m < 8; m++) { const int key = j0 + (tid >> 5) + 8 * m; vsrc[m] = kv + (key < n ? row(key) : 0) + HD + (tid & 31) * 8; } };
+  const auto vload = [&](int j0) { UNROLL for (int m = 0; m < 8; m++) vpre[m] = *(const uint4 *)vsrc[m]; const int key = j0 + (tid >> 2); ppre = key < n ? *(const f4 *)(pr + key * QH + (tid & 3) * 4) : f4{}; };
   f4 acc[2][2] = {};
-  for (int j = 0; j < n; j++) {
-    const u16 *v = kv + row(j) + HD + lane * 8; const uint2 pb = *(const uint2 *)(pr + j * QH + h0); const f4 a = bf4(v), b = bf4(v + 4);
-    acc[0][0] += a * f_of(pb.x); acc[0][1] += b * f_of(pb.x); acc[1][0] += a * f_of(pb.y); acc[1][1] += b * f_of(pb.y);
+  vrows(0); vload(0);
+  for (int j0 = 0; j0 < n; j0 += VB) {
+    __syncthreads(); UNROLL for (int m = 0; m < 8; m++) Vs[((tid >> 5) + 8 * m) * (HD / 8) + (tid & 31)] = vpre[m]; *(f4 *)(Ps + (tid >> 2) * QH + (tid & 3) * 4) = ppre; __syncthreads();
+    if (j0 + VB < n) { vrows(j0 + VB); vload(j0 + VB); }
+    const int m = min(VB, n - j0);
+    for (int j = 0; j < m; j++) {
+      const u16 *v = (const u16 *)&Vs[j * (HD / 8) + lane]; const uint2 pb = *(const uint2 *)(Ps + j * QH + h0); const f4 a = bf4(v), b = bf4(v + 4);
+      acc[0][0] += a * f_of(pb.x); acc[0][1] += b * f_of(pb.x); acc[1][0] += a * f_of(pb.y); acc[1][1] += b * f_of(pb.y);
+    }
   }
   UNROLL for (int h = 0; h < 2; h++) UNROLL for (int j = 0; j < 2; j++) *(f4 *)(out + t * QH * HD + (h0 + h) * HD + lane * 8 + 4 * j) = acc[h][j] * inv[h];
 }
