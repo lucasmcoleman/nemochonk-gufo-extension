@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The tool-call patch is proposed upstream as [gufo#2141](https://github.com/gufo-org/gufo/pull/2141). The shipped patch now matches it (its test is wrapped to gufo's 80 columns; the fix itself is unchanged).
+
 ## 0.1.6 (2026-12-18)
 
 - **Tool calls work through `gufo serve`.** Every request with tools failed with HTTP 400 ("a tool syntax needs open and close literals"): gufo requires a closing marker after a call, and NemoChonk's calls end with their JSON object. `patches/gufo-tool-calls-without-close.patch` lets gufo accept a format with no close when its arguments are one JSON object after a name marker, and adds a check to gufo's `json_constraint_test` that fails without the patch. With it, a call and the answer from the tool's result work, streamed and not.

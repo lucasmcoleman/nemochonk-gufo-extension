@@ -18,10 +18,10 @@ index 8b5270ed..c3ba6ce8 100644
    return BuildTools(std::move(answer), std::move(tools), required, parallel,
                      &syntax);
 diff --git a/tests/runtime/constraint/json_constraint_test.cpp b/tests/runtime/constraint/json_constraint_test.cpp
-index be7109ef..1bca345d 100644
+index be7109ef..6ffc3d12 100644
 --- a/tests/runtime/constraint/json_constraint_test.cpp
 +++ b/tests/runtime/constraint/json_constraint_test.cpp
-@@ -38,6 +38,50 @@ bool Accepts(const JsonConstraint& grammar, std::string_view text) {
+@@ -38,6 +38,53 @@ bool Accepts(const JsonConstraint& grammar, std::string_view text) {
    return grammar.Complete(state);
  }
  
@@ -38,13 +38,16 @@ index be7109ef..1bca345d 100644
 +                      JsonConstraint::ToolParameters(schema, false, syntax));
 +    return list;
 +  };
-+  const std::string call = R"(<[TOOL_CALLS]>lookup_bin<[ARGS]>{"part": "XK-71"})";
++  const std::string call =
++      R"(<[TOOL_CALLS]>lookup_bin<[ARGS]>{"part": "XK-71"})";
 +  const auto required =
 +      JsonConstraint::WithTools(nullptr, tools(), true, false, syntax);
 +  assert(Accepts(*required, call));
-+  assert(!Accepts(*required, R"(<[TOOL_CALLS]>lookup_bin<[ARGS]>{"part": "XK-71")"));
++  assert(!Accepts(*required,
++                  R"(<[TOOL_CALLS]>lookup_bin<[ARGS]>{"part": "XK-71")"));
 +  assert(!Accepts(*required, R"(<[TOOL_CALLS]>lookup_bin<[ARGS]>{})"));
-+  assert(!Accepts(*required, R"(<[TOOL_CALLS]>find_bin<[ARGS]>{"part": "XK-71"})"));
++  assert(!Accepts(*required,
++                  R"(<[TOOL_CALLS]>find_bin<[ARGS]>{"part": "XK-71"})"));
 +  const auto parallel =
 +      JsonConstraint::WithTools(nullptr, tools(), true, true, syntax);
 +  assert(Accepts(*parallel, call + call));
@@ -72,7 +75,7 @@ index be7109ef..1bca345d 100644
  // A required tagged call may follow a short gap, not unbounded whitespace.
  void TestRequiredTaggedCallLeadingSpace() {
    using Format = JsonConstraint::ToolFormat;
-@@ -4041,6 +4085,7 @@ int main(int argc, char** argv) {
+@@ -4041,6 +4088,7 @@ int main(int argc, char** argv) {
    TestNativeRequestMaskReuse();
    TestReasoningConstraint();
    TestAutomaticTools();
