@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6 (2026-12-18)
+
+- **Tool calls work through `gufo serve`.** Every request with tools failed with HTTP 400 ("a tool syntax needs open and close literals"): gufo requires a closing marker after a call, and NemoChonk's calls end with their JSON object. `patches/gufo-tool-calls-without-close.patch` lets gufo accept a format with no close when its arguments are one JSON object after a name marker, and adds a check to gufo's `json_constraint_test` that fails without the patch. With it, a call and the answer from the tool's result work, streamed and not.
+- The README's `gufo serve` and memory numbers are now measured on 0.1.5: a 40,227-token prompt reaches its first token after 33.8 s (was 62.4 s on 0.1.0), and loading takes 57,437 MiB of GTT.
+- No engine change: outputs are as in 0.1.5.
+
 ## 0.1.5 (2026-12-17)
 
 - **Faster prefill attention:** a token's selected keys now go through LDS in coalesced stages of 256 keys x 64 dims, and its values 64 keys at a time with their probabilities, so the block's 8 waves share them instead of each reading them from memory. Every dot product and sum keeps its order. 256 tokens against 2,048 selected keys out of 8,192 went from 5.95 to 2.18 ms (micro-benchmark), and attention's share of an 8,192-token prompt dropped from 2,451 to 1,075 ms.
