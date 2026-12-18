@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- README: states exactly when the 4-bit copy is used: every batch of 1 to 4 tokens, which includes a prompt chunk of 1 to 4 tokens, not decode alone. Checked with prompts ending in chunks of 1, 2, 3 and 4 tokens: only the logprobs computed in that final chunk change, everything before it is byte-identical to 8 bits, and drafted text matches undrafted text on all runs. The 92.7% agreement figure is labelled as the separate `sim` measurement.
+- `tests/oracle.cpp`: `NEMOCHONK_CHUNK` sets the prompt chunk, for these checks.
+
 ## 0.1.10 (2026-12-18)
 
 - `NEMOCHONK_DENSE4` is read strictly. In 0.1.9 any set value, `0` and empty included, turned the 4-bit option on. Now unset, empty or `0` keeps 8 bits, `1` and `sim` select the option, and anything else stops the engine with an error. `tests/options_test.cpp` covers these cases. Outputs are unchanged: byte-identical to 0.1.5 by default and to 0.1.9 with `NEMOCHONK_DENSE4=1`.

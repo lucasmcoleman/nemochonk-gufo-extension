@@ -2,7 +2,8 @@
 // reference writes them; then checks that drafting gives the same text, and with `bench` measures speed.
 // oracle DIR PROMPTS OUT profile N DRAFTS TOKENS: no checks; decodes TOKENS tokens after an N-token prompt and prints the
 // CLOCK_MONOTONIC and CLOCK_BOOTTIME window around it, for a kernel trace (rocprofv3 --kernel-trace) of decode alone.
-// NEMOCHONK_CONTEXT sets the engine's context (default 16384); a profile prompt must fit in it.
+// NEMOCHONK_CONTEXT sets the engine's context (default 16384); a profile prompt must fit in it. NEMOCHONK_CHUNK sets the prompt
+// chunk (default 2048), to test prompts that end in a chunk of 1 to 4 tokens.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -41,7 +42,7 @@ static int Greedy(Engine &e, Session *s, Engine::Logits l, int n, int drafts, st
   return steps;
 }
 int main(int argc, char **argv) try {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0); const bool bench = argc > 4; auto t0 = Clock::now(); Engine e(argv[1], std::getenv("NEMOCHONK_CONTEXT") ? std::atoi(std::getenv("NEMOCHONK_CONTEXT")) : 16384, 2048);
+  std::setvbuf(stdout, nullptr, _IOLBF, 0); const bool bench = argc > 4; auto t0 = Clock::now(); Engine e(argv[1], std::getenv("NEMOCHONK_CONTEXT") ? std::atoi(std::getenv("NEMOCHONK_CONTEXT")) : 16384, std::getenv("NEMOCHONK_CHUNK") ? std::atoi(std::getenv("NEMOCHONK_CHUNK")) : 2048);
   std::printf("loaded in %.1f s: weights %.2f GB, scratch %.2f GB, session %.3f GB\n", Ms(t0) / 1e3, e.weight_bytes() / 1e9, e.scratch_bytes() / 1e9, e.session_bytes() / 1e9);
   Session *s = e.Create(); std::ifstream in(argv[2]); std::ofstream out(argv[3]); std::string line; bool first = true; const int V = e.vocab(); std::vector<int> longest;
   if (argc > 7 && std::string(argv[4]) == "profile") {

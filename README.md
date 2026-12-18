@@ -71,7 +71,7 @@ NEMOCHONK_DENSE4=1 build/gufo serve llm --model /path/to/NemoChonk-Nano-95B-A7B-
   --context 65536 --sessions 1 --speculative mtp
 ```
 
-Decode reads the dense weights (attention projections, shared experts, dense FFNs, the router and expert latents) once per token, at 8 bits. `NEMOCHONK_DENSE4=1` adds a 4-bit copy of most of them for decode, while prompts are still read at 8 bits. It uses 1.92 GB more memory. Measured on 0.1.9 with the engine test tool:
+Decode reads the dense weights (attention projections, shared experts, dense FFNs, the router and expert latents) once per token, at 8 bits. `NEMOCHONK_DENSE4=1` adds a 4-bit copy of most of them, used for every batch of 1 to 4 tokens: each decode step, each check of drafts, and a prompt chunk of 1 to 4 tokens (a short prompt, or the end of a prompt 1 to 4 tokens past a multiple of the 2,048-token chunk). Longer prompt chunks are read at 8 bits. It uses 1.92 GB more memory. Measured on 0.1.9 with the engine test tool:
 
 | Context | 0 drafts | 2 drafts | 3 drafts |
 | ---: | ---: | ---: | ---: |
@@ -82,7 +82,7 @@ Decode reads the dense weights (attention projections, shared experts, dense FFN
 
 Tokens/s, 8-bit → 4-bit.
 
-It costs some accuracy. With the 4-bit values used everywhere, prompts included, the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits, either set of output projections alone made the long prompt's perplexity more than 50% worse (with a plain max/7 scale), and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality. Unset, empty or `0` keeps 8 bits; any other value stops the engine with an error.
+It costs some accuracy. In a separate measurement with the 4-bit values used in every batch (`sim`), the longest test prompt (4,651 tokens) scores 0.94% worse perplexity than vLLM (0.73% at 8 bits), and the top choice matches vLLM at 92.7% of positions (95.9% at 8 bits). With the option as shipped, greedy text matches vLLM for all 16 tokens on 3 of the 4 test prompts, and drafted text matches undrafted text on all 12 runs. The attention output projections and the output head stay at 8 bits: at 4 bits, either set of output projections alone made the long prompt's perplexity more than 50% worse (with a plain max/7 scale), and the head lowered top-choice agreement. `NEMOCHONK_DENSE4=sim` puts the 4-bit values into every path, for checking quality. Unset, empty or `0` keeps 8 bits; any other value stops the engine with an error.
 
 ## Limits
 
