@@ -333,8 +333,10 @@ KERNEL(256) k_mqa_score(const u8 *ik, const float *is, const u8 *qi, const float
   }
 }
 // The SEL best keys of each token in position order (all of them if there are no more); ties go to the lower position.
+// A radix select finds the SEL-th key byte by byte, then the block walks the keys in position order, 256 at a time, and puts each
+// chosen key at (greater keys before it) + min(equal keys before it, need). Every pass reads the keys coalesced.
 KERNEL(256) k_mqa_pick(const float *scores, int stride, int p0, int *idx, int *count) {
-  __shared__ int hist[256], gt[256], eq[256]; const i64 t = blockIdx.x; const int n = p0 + t + 1, tid = threadIdx.x; int *o = idx + t * SEL;
+  __shared__ int hist[256], wg[8], we[8]; const i64 t = blockIdx.x; const int n = p0 + t + 1, tid = threadIdx.x, lane = tid & 31, w = tid >> 5; int *o = idx + t * SEL;
   if (n <= SEL) { for (int j = tid; j < n; j += 256) o[j] = j; if (tid == 0) count[t] = n; return; }
   const float *s = scores + t * stride; const auto key = [&](int j) { const u32 u = __float_as_uint(s[j]); return u ^ ((u32)((int)u >> 31) | 0x80000000u); };   // sorts as the floats do
   u32 prefix = 0; int need = SEL;   // keys still to take among those that share the prefix
@@ -345,11 +347,17 @@ KERNEL(256) k_mqa_pick(const float *scores, int stride, int p0, int *idx, int *c
     __syncthreads();
     int b = 255; while (b > 0 && hist[b] < need) need -= hist[b--]; prefix |= (u32)b << shift; __syncthreads();
   }
-  const int per = (n + 255) / 256, first = tid * per, last = min(n, first + per); int g = 0, e = 0;
-  for (int j = first; j < last; j++) { const u32 u = key(j); g += u > prefix; e += u == prefix; }
-  gt[tid] = g; eq[tid] = e; __syncthreads();
-  g = e = 0; for (int i = 0; i < tid; i++) { g += gt[i]; e += eq[i]; }
-  for (int j = first; j < last; j++) { const u32 u = key(j); if (u > prefix) o[g++ + min(e, need)] = j; else if (u == prefix) { if (e < need) o[g + e] = j; e++; } }
+  int gbase = 0, ebase = 0; const u32 below = (1u << lane) - 1;
+  for (int base = 0; base < n; base += 256) {
+    const int j = base + tid; const u32 u = j < n ? key(j) : 0u; const bool G = j < n && u > prefix, E = j < n && u == prefix;
+    const u32 bg = (u32)__ballot(G), be = (u32)__ballot(E);
+    if (lane == 0) { wg[w] = __popc(bg); we[w] = __popc(be); }
+    __syncthreads();
+    int g = gbase + __popc(bg & below), e = ebase + __popc(be & below), gt = 0, et = 0;
+    UNROLL for (int i = 0; i < 8; i++) { if (i < w) { g += wg[i]; e += we[i]; } gt += wg[i]; et += we[i]; }
+    if (G) o[g + min(e, need)] = j; else if (E && e < need) o[g + e] = j;
+    gbase += gt; ebase += et; __syncthreads();
+  }
   if (tid == 0) count[t] = SEL;
 }
 // One token per block. Keys and values go through LDS. Scoring takes 256 keys x 64 dims per stage, and a thread scores 4 keys for

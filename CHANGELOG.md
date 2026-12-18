@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.7 (2026-12-18)
 
+- Long prompts read faster. The attention key pick (`k_mqa_pick`) now reads each token's scores in coalesced passes and places the chosen keys with wave ballots, where 0.1.6 had each thread walk its own slice. It picks the same keys: the golden outputs are byte-identical, and a micro-benchmark matches 0.1.6 entry for entry at 5,000 to 240,000 positions, ties included. At 243,047 tokens the first token comes after 242.7 s instead of 567.7 s; at 126,047 tokens, 111.9 s instead of 143.7 s. Speed up to 12,000 tokens is unchanged.
+- Long context is measured: with `--context 262144` (59,589 MiB of GTT), a needle test finds all three needles at 126,047 and 243,047 tokens.
 - `patches/gufo-tool-calls-without-close.patch` now matches gufo#2141's second commit, which moves the check into `ToolSyntax::EndsItself()` so `json_constraint.cpp` stays within gufo's line cap. Behavior is the same.
-- Long context is measured: with `--context 262144` (59,589 MiB of GTT), a needle test finds all three needles at 126,047 and 243,047 tokens. The first token takes 143.7 s and 567.7 s.
+- `tests/oracle.cpp`: `NEMOCHONK_CONTEXT` sets the engine's context, for profiles of long prompts.
 - The tool-call patch is proposed upstream as [gufo#2141](https://github.com/gufo-org/gufo/pull/2141). The shipped patch now matches it (its test is wrapped to gufo's 80 columns; the fix itself is unchanged).
 
 ## 0.1.6 (2026-12-18)
