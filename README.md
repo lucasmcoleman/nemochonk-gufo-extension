@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.2, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
+**Status:** 0.1.3, experimental. It handles text, plus tool calls in the model's own format. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2 and gufo v0.43.0-7 (`4b866ba6`, extension API 0.3.113 or later).
 
 ## Numbers
 
@@ -14,22 +14,22 @@ Decode speed in tokens/s, by prompt length and by number of drafted tokens:
 
 | Prompt tokens | 0 drafts | 1 draft | 2 drafts (default) | 3 drafts |
 | --- | --- | --- | --- | --- |
-| 128 | 35.4 | 50.6 | **53.4** | 52.4 |
-| 1,024 | 35.2 | 49.4 | **54.5** | 50.6 |
-| 4,096 | 34.6 | 49.7 | **49.3** | 46.8 |
-| 12,000 | 34.8 | 53.6 | **61.4** | 62.5 |
+| 128 | 35.7 | 50.8 | **53.6** | 52.3 |
+| 1,024 | 35.6 | 49.6 | **55.1** | 51.0 |
+| 4,096 | 34.8 | 49.8 | **49.3** | 46.9 |
+| 12,000 | 34.6 | 53.7 | **61.6** | 62.5 |
 
 Prefill (time to read the prompt):
 
 | Prompt tokens | Time | Tokens/s |
 | --- | --- | --- |
-| 1,024 | 1.5 s | 675 |
-| 4,096 | 5.9 s | 695 |
-| 12,000 | 17.6 s | 681 |
+| 1,024 | 1.1 s | 914 |
+| 4,096 | 4.3 s | 956 |
+| 12,000 | 13.2 s | 909 |
 
 **Through `gufo serve` (0.1.0):** a 40,227-token prompt read at 645.5 tokens/s, so the first token came after 62.4 s. Decode then ran at 44.1 tokens/s with 2 drafts. Of 1,808 drafted tokens, 1,280 were accepted (71%).
 
-**Memory:** 56,973 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1` (measured on 0.1.0). 0.1.2 adds 464 MiB for the drafter's 4-bit copy of the output head (computed, not measured).
+**Memory:** 56,973 MiB of GTT once loaded, with `gufo serve --context 65536 --sessions 1` (measured on 0.1.0). 0.1.2 and later add 464 MiB for the drafter's 4-bit copy of the output head (computed, not measured).
 
 ## Correctness
 
@@ -59,7 +59,7 @@ build/gufo serve llm --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --context 65536 --sessions 1 --speculative mtp
 ```
 
-The default is 2 drafts per step, the fastest setting in the table above up to 4,096 tokens of context. At 12,000, 3 drafts is 2% faster (62.5 against 61.4 tokens/s). The MTP layer was trained for 3.
+The default is 2 drafts per step, the fastest setting in the table above up to 4,096 tokens of context. At 12,000, 3 drafts is 1.5% faster (62.5 against 61.6 tokens/s). The MTP layer was trained for 3.
 
 ## Limits
 

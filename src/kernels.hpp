@@ -142,34 +142,55 @@ template <int F32> KERNEL(256) k_quant(const void *x, int xs, int K, u8 *q, floa
     q[t * K + b * 32 + (pairs ? slot_of(lane) : lane)] = (u8)(int)(s > 0.f ? rintf(v / s) : 0.f); if (lane == 0) qs[t * (K / 32) + b] = s * mul;
   }
 }
-// 128 rows x 64 tokens per block; a wave owns 32 rows. WMMA: lane = (token of the tile, row parity), so accumulator l holds row 2 l + parity.
-template <int ACT> KERNEL(128) k_gemm(const u8 *x, const float *xs, Lin m, void *out, int os, int out32, int T) {
-  constexpr int M = 4; const int lane = threadIdx.x & 31, sub = lane & 15, par = lane >> 4, row0 = blockIdx.x * 128 + (threadIdx.x >> 5) * 32, kbs = m.K / 32;
-  if (row0 >= m.N) return;
-  const uint4 *wa = (const uint4 *)(m.w + (i64)(row0 + sub) * m.stride), *wb = (const uint4 *)(m.w + (i64)(row0 + 16 + sub) * m.stride);
-  const uint4 *sp = (const uint4 *)(m.sc + (i64)(row0 / 32) * kbs * 32 + par * 16);
-  int tok[M]; const uint4 *xp[M]; const float *xsp[M]; f8 acc[M][2];
-  UNROLL for (int t = 0; t < M; t++) { tok[t] = blockIdx.y * 16 * M + t * 16 + sub; const i64 s = tok[t] < T ? tok[t] : T - 1; xp[t] = (const uint4 *)(x + s * m.K); xsp[t] = xs + s * kbs; acc[t][0] = acc[t][1] = f8{}; }
-  const int nt = min(M, (T - (int)blockIdx.y * 16 * M + 15) / 16);
-  struct In { uint4 a[2], b[2], s[2], x[M][2]; float xs[M]; } cur, nxt;
-  const auto fetch = [&](In &in, int g) {
-    UNROLL for (int i = 0; i < 2; i++) { in.a[i] = wa[2 * g + i]; in.b[i] = wb[2 * g + i]; in.s[i] = sp[4 * g + i]; }
-    UNROLL for (int t = 0; t < M; t++) { in.x[t][0] = xp[t][2 * g]; in.x[t][1] = xp[t][2 * g + 1]; in.xs[t] = xsp[t][g]; }
+// 128 rows x 128 tokens per block of 8 waves; wave (wr, wc) owns rows wr * 32.. and tokens wc * 64... K goes through LDS 64 bytes (two
+// blocks of 32) at a time, double buffered, the next stage fetched into registers while this one computes; a row of LDS has one
+// uint4 of padding against bank conflicts. WMMA: lane = (token of the tile, row parity), so accumulator l holds row 2 l + parity.
+constexpr int GBM = 128, GBN = 128, GKS = 2, GRW = GKS * 2 + 1;
+template <int ACT> KERNEL(256) k_gemm(const u8 *x, const float *xs, Lin m, void *out, int os, int out32, int T) {
+  __shared__ uint4 Ws[2][GBM][GRW], Xs[2][GBN][GRW], Wsc[2][GBM / 32][GKS][4]; __shared__ float Xsc[2][GKS][GBN];
+  const int tid = threadIdx.x, lane = tid & 31, sub = lane & 15, par = lane >> 4, wave = tid >> 5, wr = wave & 3, wc = wave >> 2;
+  const int r_block = blockIdx.x * GBM, t_block = blockIdx.y * GBN, kbs = m.K / 32, stages = kbs / GKS;
+  const u8 *wsrc[2], *xsrc[2]; int dst[2];   // a thread stages 2 uint4 of weights and 2 of activations: row idx / 4, part idx % 4
+  UNROLL for (int j = 0; j < 2; j++) {
+    const int idx = tid + 256 * j, row = idx >> 2, part = idx & 3; dst[j] = row * GRW + part;
+    wsrc[j] = m.w + (i64)min(r_block + row, m.N - 1) * m.stride + part * 16; xsrc[j] = x + (i64)min(t_block + row, T - 1) * m.K + part * 16;
+  }
+  const int sg = tid >> 3, skb = (tid >> 2) & 1, sq = tid & 3, xt = tid & 127, xk = tid >> 7;   // threads 0..31 stage weight scales
+  const u16 *ssrc = m.sc + ((i64)min(r_block / 32 + sg, m.N / 32 - 1) * kbs + skb) * 32 + sq * 8; const float *xssrc = xs + (i64)min(t_block + xt, T - 1) * kbs + xk;
+  struct { uint4 w[2], x[2], s; float xs; } pre;
+  const auto fetch = [&](int st) {
+    UNROLL for (int j = 0; j < 2; j++) { pre.w[j] = *(const uint4 *)(wsrc[j] + st * GKS * 32); pre.x[j] = *(const uint4 *)(xsrc[j] + st * GKS * 32); }
+    if (tid < 32) pre.s = *(const uint4 *)(ssrc + (i64)st * GKS * 32); pre.xs = xssrc[st * GKS];
   };
-  fetch(cur, 0);
-  for (int g = 0; g < kbs; g++) {
-    if (g + 1 < kbs) fetch(nxt, g + 1);
-    f8 rs[2]; UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 4; l++) { const u32 v = ((const u32 *)&cur.s[i])[l]; rs[i][2 * l] = f_of(v << 16); rs[i][2 * l + 1] = f_of(v & 0xffff0000u); }
-    UNROLL for (int t = 0; t < M; t++) if (t < nt) {
-      acc[t][0] += to_f8(wmma(cur.a[1], cur.x[t][1], wmma(cur.a[0], cur.x[t][0], i32x8{}))) * (rs[0] * cur.xs[t]);
-      acc[t][1] += to_f8(wmma(cur.b[1], cur.x[t][1], wmma(cur.b[0], cur.x[t][0], i32x8{}))) * (rs[1] * cur.xs[t]);
+  const auto store = [&](int b) {
+    UNROLL for (int j = 0; j < 2; j++) { (&Ws[b][0][0])[dst[j]] = pre.w[j]; (&Xs[b][0][0])[dst[j]] = pre.x[j]; }
+    if (tid < 32) Wsc[b][sg][skb][sq] = pre.s; Xsc[b][xk][xt] = pre.xs;
+  };
+  const int nt = min(4, (T - (t_block + wc * 64) + 15) / 16);   // token tiles of this wave that hold tokens (may be none)
+  f8 acc[4][2]; UNROLL for (int t = 0; t < 4; t++) acc[t][0] = acc[t][1] = f8{};
+  fetch(0); store(0); __syncthreads();
+  for (int st = 0; st < stages; st++) {
+    const int b = st & 1; if (st + 1 < stages) fetch(st + 1);
+    UNROLL for (int k = 0; k < GKS; k++) {
+      uint4 a[2][2], xv[4][2]; f8 rs[2]; float xsv[4];
+      UNROLL for (int i = 0; i < 2; i++) {
+        UNROLL for (int h = 0; h < 2; h++) a[i][h] = Ws[b][wr * 32 + 16 * i + sub][k * 2 + h];
+        const uint4 sv = Wsc[b][wr][k][par * 2 + i]; UNROLL for (int l = 0; l < 4; l++) { const u32 v = ((const u32 *)&sv)[l]; rs[i][2 * l] = f_of(v << 16); rs[i][2 * l + 1] = f_of(v & 0xffff0000u); }
+      }
+      UNROLL for (int t = 0; t < 4; t++) { UNROLL for (int h = 0; h < 2; h++) xv[t][h] = Xs[b][wc * 64 + 16 * t + sub][k * 2 + h]; xsv[t] = Xsc[b][k][wc * 64 + 16 * t + sub]; }
+      UNROLL for (int t = 0; t < 4; t++) if (t < nt) {
+        acc[t][0] += to_f8(wmma(a[0][1], xv[t][1], wmma(a[0][0], xv[t][0], i32x8{}))) * (rs[0] * xsv[t]);
+        acc[t][1] += to_f8(wmma(a[1][1], xv[t][1], wmma(a[1][0], xv[t][0], i32x8{}))) * (rs[1] * xsv[t]);
+      }
     }
-    __builtin_amdgcn_sched_barrier(0); cur = nxt;
+    if (st + 1 < stages) store(b ^ 1);
+    __syncthreads();
   }
-  UNROLL for (int t = 0; t < M; t++) if (tok[t] < T) UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 8; l++) {
-    const float y = ACT ? clamp_relu2(acc[t][i][l]) : acc[t][i][l]; const i64 o = (i64)tok[t] * os + row0 + 16 * i + 2 * l + par;
+  const int row0 = r_block + wr * 32; if (row0 >= m.N) return;
+  UNROLL for (int t = 0; t < 4; t++) { const int tok = t_block + wc * 64 + 16 * t + sub; if (tok < T) UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 8; l++) {
+    const float y = ACT ? clamp_relu2(acc[t][i][l]) : acc[t][i][l]; const i64 o = (i64)tok * os + row0 + 16 * i + 2 * l + par;
     if (out32) ((float *)out)[o] = y; else ((u16 *)out)[o] = to_bf(y);
-  }
+  } }
 }
 
 // ---- Residual streams: S[t] is 3 x D fp32. ----

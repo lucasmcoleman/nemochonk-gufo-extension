@@ -215,7 +215,7 @@ struct Engine::Impl {
       case 4: k_matvec<4, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
       default:
         k_quant<F32><<<T, 256, 0, q>>>(x, xs, m.K, qx, qs, 0, NORM, EPS);
-        k_gemm<ACT><<<dim3((m.N + 127) / 128, (T + 63) / 64), 128, 0, q>>>(qx, qs, m, out, os, out32, T);
+        k_gemm<ACT><<<dim3((m.N + GBM - 1) / GBM, (T + GBN - 1) / GBN), 256, 0, q>>>(qx, qs, m, out, os, out32, T);
     }
   }
   static Lin Rows(Lin m, int first, int n) { m.w += (i64)first * m.stride; m.sc += (i64)first * m.K / 32; m.N = n; return m; }   // first: a multiple of 32
