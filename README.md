@@ -4,7 +4,7 @@ This is a [gufo](https://github.com/gufo-org/gufo) extension (id `nemochonk`). I
 
 It reads the model's released safetensors folder as it is. There is no GGUF and no conversion step.
 
-**Status:** 0.1.11, experimental. It handles text, plus tool calls in the model's own format. It needs gufo `cea9eab` (2026-12-18) or later. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2. The measurements below used gufo v0.43.0-7 (`4b866ba6`) with the tool-call fix that gufo later merged; the extension also builds against gufo main `3d8c00cc`.
+**Status:** 0.1.12, experimental. It handles text, plus tool calls in the model's own format. It needs gufo `cea9eab` (2026-12-18) or later, extension API 0.3.115. It has been tested on one machine only: a Ryzen AI Max+ 395 (gfx1151, 128 GB) with ROCm 7.2.2. The measurements below used gufo v0.43.0-7 (`4b866ba6`) with the tool-call fix that gufo later merged; the extension also builds against gufo main `3d8c00cc`.
 
 ## Numbers
 

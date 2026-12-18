@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12 (2026-12-18)
+
+- `extension.json` asks for extension API 0.3.115 (was 0.3.113). That is the first API revision with gufo's tool-call fix, so an install by API version no longer lands on a gufo whose tool calls fail; only one gufo main commit (`0c66c415`) has API 0.3.115 without the fix. Code unchanged.
+
 ## 0.1.11 (2026-12-18)
 
 - No gufo patch any more: the tool-call fix merged upstream as gufo#2141 (`cea9eab`), identical to the patch this repo shipped. Use gufo `cea9eab` or later. `patches/` is removed. Built against gufo main `3d8c00cc` with no patch.
