@@ -238,33 +238,46 @@ KERNEL(256) k_argmax(const float *x, int *out) {
 // ---- Gated DeltaProduct, one head per block: the causal convolution of q, k and v, decay and update gates, the Householder updates
 // of the 64 x 128 state and its gated, normalized readout (the norm's weight is folded into the output projection). A wave owns 8
 // value rows, a lane 4 key columns. Up to MAXROWS tokens keep the state after each one, so a rejected draft only moves the position.
-KERNEL(256) k_gdp(const u16 *x, const u16 *conv, u16 *ring, float *state, const float *a_log, const float *dt_bias, u16 *out, int p0, int T, float eps) {
-  constexpr int W = 4, CONV = KD * (1 + HP) + VD * HP, CH = CONV + VD;
-  __shared__ float ch[W * CH], yo[W * VD], ys[W * 8];
+KERNEL(256) k_gdp(const u16 *__restrict__ x, const u16 *__restrict__ conv, u16 *__restrict__ ring, float *__restrict__ state, const float *a_log, const float *dt_bias, u16 *__restrict__ out, int p0, int T, float eps) {
+  // W tokens at a time: a thread owns channels threadIdx.x + 256 j, loads all their inputs for the W tokens before using any (the
+  // conv's last three inputs carry over in registers), and the gates go through LDS, so the token loop never waits on memory.
+  constexpr int W = 8, CONV = KD * (1 + HP) + VD * HP, CH = CONV + VD, NC = CH / 256, NG = 1 + HP;
+  static_assert(CH % 256 == 0 && 256 % VD == 0);
+  __shared__ float ch[W * CH], yo[W * VD], ys[W * 8], gt[W * NG];
   const int h = blockIdx.x, lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row0 = wave * 8, col0 = lane * 4;
   f4 S[8]; { const float *p = state + (((i64)(p0 % SLOTS) * GH + h) * VD + row0) * KD + col0; UNROLL for (int r = 0; r < 8; r++) S[r] = p0 > 0 ? *(const f4 *)(p + r * KD) : f4{0.f, 0.f, 0.f, 0.f}; }
   const auto unit = [&](f4 v, float s) { return v * (s / sqrtf(wave_sum(dot4(v, v)) + 1e-6f)); };
   const float rate = -expf(a_log[h]), bias = dt_bias[h];
+  int g[NC]; f4 w[NC]; float s0[NC], s1[NC], s2[NC];
+  UNROLL for (int j = 0; j < NC; j++) {
+    const int c = threadIdx.x + 256 * j;
+    g[j] = c < KD ? h * KD + c : c < KD * (1 + HP) ? (GH + h * HP) * KD + c - KD : c < CONV ? GH * (1 + HP) * KD + h * HP * VD + c - KD * (1 + HP) : QKV + h * VD + c - CONV;
+    if (c < CONV) {
+      const auto in = [&](int t) { return p0 + t >= 0 ? bf(ring[(i64)((p0 + t) % RING) * QKV + g[j]]) : 0.f; };
+      w[j] = bf4(conv + (i64)g[j] * 4); s0[j] = in(-3); s1[j] = in(-2); s2[j] = in(-1);
+    }
+  }
+  const int gi = threadIdx.x % NG, gcol = gi ? GH + h * HP + gi - 1 : h;   // threads < W * NG stage gate gi of token threadIdx.x / NG
   for (int t0 = 0; t0 < T; t0 += W) {
     const int n = min(W, T - t0);
-    UNROLL for (int c = threadIdx.x; c < CH; c += 256) {
+    u16 raw[NC][W]; UNROLL for (int j = 0; j < NC; j++) UNROLL for (int t = 0; t < W; t++) if (t < n) raw[j][t] = x[(i64)(t0 + t) * GIN + g[j]];
+    if (threadIdx.x < W * NG && (int)threadIdx.x / NG < n) gt[threadIdx.x] = bf(x[(i64)(t0 + threadIdx.x / NG) * GIN + QKV + GOUT + gcol]);
+    UNROLL for (int j = 0; j < NC; j++) {
+      const int c = threadIdx.x + 256 * j;
       if (c < CONV) {
-        const int g = c < KD ? h * KD + c : c < KD * (1 + HP) ? (GH + h * HP) * KD + c - KD : GH * (1 + HP) * KD + h * HP * VD + c - KD * (1 + HP);
-        const auto in = [&](int t) { return t >= 0 ? bf(x[(i64)t * GIN + g]) : p0 + t >= 0 ? bf(ring[(i64)((p0 + t) % RING) * QKV + g]) : 0.f; };
-        const f4 w = bf4(conv + (i64)g * 4); float s0 = in(t0 - 3), s1 = in(t0 - 2), s2 = in(t0 - 1);
-        for (int t = 0; t < n; t++) {
-          const u16 raw = x[(i64)(t0 + t) * GIN + g]; if (t0 + t >= T - RING) ring[(i64)((p0 + t0 + t) % RING) * QKV + g] = raw;
-          const float v = bf(raw), a = s0 * w.x + s1 * w.y + s2 * w.z + v * w.w; ch[t * CH + c] = bf(to_bf(a * sigmoid(a))); s0 = s1; s1 = s2; s2 = v;
+        UNROLL for (int t = 0; t < W; t++) if (t < n) {
+          if (t0 + t >= T - RING) ring[(i64)((p0 + t0 + t) % RING) * QKV + g[j]] = raw[j][t];
+          const float v = bf(raw[j][t]), a = s0[j] * w[j].x + s1[j] * w[j].y + s2[j] * w[j].z + v * w[j].w; ch[t * CH + c] = bf(to_bf(a * sigmoid(a))); s0[j] = s1[j]; s1[j] = s2[j]; s2[j] = v;
         }
-      } else for (int t = 0; t < n; t++) { const float z = bf(x[(i64)(t0 + t) * GIN + QKV + h * VD + c - CONV]); ch[t * CH + c] = z * sigmoid(z); }
+      } else UNROLL for (int t = 0; t < W; t++) if (t < n) { const float z = bf(raw[j][t]); ch[t * CH + c] = z * sigmoid(z); }
     }
     __syncthreads();
     for (int t = 0; t < n; t++) {
-      const float *c = ch + t * CH; const u16 *gate = x + (i64)(t0 + t) * GIN + QKV + GOUT;
-      const float d = bf(gate[h]) + bias, e = expf(rate * (d > 20.f ? d : log1pf(expf(d))));
+      const float *c = ch + t * CH;
+      const float d = gt[t * NG] + bias, e = expf(rate * (d > 20.f ? d : log1pf(expf(d))));
       UNROLL for (int r = 0; r < 8; r++) S[r] *= e;
       UNROLL for (int p = 0; p < HP; p++) {
-        const f4 k = unit(*(const f4 *)(c + KD * (1 + p) + col0), 1.f); const float b = sigmoid(bf(gate[GH + h * HP + p]));
+        const f4 k = unit(*(const f4 *)(c + KD * (1 + p) + col0), 1.f); const float b = sigmoid(gt[t * NG + 1 + p]);
         UNROLL for (int r = 0; r < 8; r++) S[r] += k * ((c[KD * (1 + HP) + p * VD + row0 + r] - wave_sum(dot4(S[r], k))) * b);
       }
       const f4 q = unit(*(const f4 *)(c + col0), 0.08838834764831845f); float ss = 0.f;   // 128^-0.5
@@ -273,8 +286,10 @@ KERNEL(256) k_gdp(const u16 *x, const u16 *conv, u16 *ring, float *state, const 
       if (T <= MAXROWS || t0 + t == T - 1) { float *p = state + (((i64)((p0 + t0 + t + 1) % SLOTS) * GH + h) * VD + row0) * KD + col0; UNROLL for (int r = 0; r < 8; r++) *(f4 *)(p + r * KD) = S[r]; }
     }
     __syncthreads();
-    const int t = threadIdx.x >> 6, i = threadIdx.x & 63; float ss = 0.f;
-    if (t < n) { UNROLL for (int w = 0; w < 8; w++) ss += ys[t * 8 + w]; out[(i64)(t0 + t) * GOUT + h * VD + i] = to_bf(yo[t * VD + i] * rsqrtf(ss / VD + eps)); }
+    for (int t = threadIdx.x / VD; t < n; t += 256 / VD) {
+      const int i = threadIdx.x % VD; float ss = 0.f; UNROLL for (int w8 = 0; w8 < 8; w8++) ss += ys[t * 8 + w8];
+      out[(i64)(t0 + t) * GOUT + h * VD + i] = to_bf(yo[t * VD + i] * rsqrtf(ss / VD + eps));
+    }
     __syncthreads();
   }
 }
@@ -446,32 +461,65 @@ KERNEL(32) k_group_plan(const int *count, int *start, int4 *blocks, int *nblocks
 }
 KERNEL(256) k_group_place(const int *ids, int pairs, int *start, int *list) { const int i = blockIdx.x * 256 + threadIdx.x; if (i < pairs) list[atomicAdd(&start[ids[i]], 1)] = i; }
 // x is int8 with even inputs first; ACT reads a row per token and writes int8 in list order, else rows are in list order and the output is fp32 by pair.
-template <int ACT> KERNEL(128) k_expert_tiles(const u8 *x, const float *xsc, const int *list, const int4 *blocks, const int *nblocks, Mx m, void *out, float *outs) {
+// 256 rows x up to TILES * 16 pairs per block of 8 waves; a wave owns 32 rows and all the block's tiles. K goes through LDS 64 inputs
+// (two blocks of 32) at a time, double buffered, the next stage fetched into registers while this one computes: the pairs'
+// activations, the weights decoded once to int8 (even inputs, then odd, per block of 32) and the scale bytes as floats, so the
+// half-waves don't each decode the same weights. A row of LDS has one uint4 of padding against bank conflicts.
+constexpr int EBM = 256, EKS = 2; static_assert(EH % EBM == 0 && LAT % EBM == 0 && EH % (32 * EKS) == 0 && LAT % (32 * EKS) == 0);
+template <int ACT> KERNEL(256) k_expert_tiles(const u8 *x, const float *xsc, const int *list, const int4 *blocks, const int *nblocks, Mx m, void *out, float *outs) {
+  constexpr int XP = EKS * 2, NX = (XP + 3) / 4, ERW = XP + 1, NW = EKS;   // 16-byte activation parts per row; per thread; raw weight uint4 per thread
+  __shared__ uint4 Xs[2][TILES * 16][ERW], Ws[2][EBM][ERW]; __shared__ float Xsc[2][EKS][TILES * 16]; __shared__ alignas(16) float Wsf[2][EBM / 32][EKS][32];
   const int block = blockIdx.y; if (block >= *nblocks) return; const int4 bl = blocks[block];
-  const int lane = threadIdx.x & 31, sub = lane & 15, par = lane >> 4, row0 = blockIdx.x * 128 + (threadIdx.x >> 5) * 32, kbs = m.K / 32, nt = bl.z; const i64 base = (i64)bl.x * m.N + row0;
-  const uint4 *wa = (const uint4 *)(m.w + (base + sub) * m.stride), *wb = (const uint4 *)(m.w + (base + 16 + sub) * m.stride), *sp = (const uint4 *)(m.sc + base * kbs + par * 16);
-  int pos[TILES], pid[TILES]; const uint4 *xp[TILES]; const float *xsp[TILES]; f8 acc[TILES][2];
-  UNROLL for (int t = 0; t < TILES; t++) { pos[t] = bl.y + (t < nt ? t : 0) * 16 + sub; pid[t] = list[pos[t]]; const i64 s = ACT ? (pid[t] >= 0 ? pid[t] / TOPK : 0) : pos[t]; xp[t] = (const uint4 *)(x + s * m.K); xsp[t] = xsc + s * kbs; acc[t][0] = acc[t][1] = f8{}; }
-  struct In { uint4 a, b, s, x[TILES][2]; float xs[TILES]; } cur, nxt;
-  const auto fetch = [&](In &in, int g) { in.a = wa[g]; in.b = wb[g]; in.s = sp[2 * g]; UNROLL for (int t = 0; t < TILES; t++) { in.x[t][0] = xp[t][2 * g]; in.x[t][1] = xp[t][2 * g + 1]; in.xs[t] = xsp[t][g]; } };
+  const int tid = threadIdx.x, lane = tid & 31, sub = lane & 15, par = lane >> 4, wave = tid >> 5, rb = blockIdx.x * EBM, row0 = rb + wave * 32, kbs = m.K / 32, nt = bl.z, stages = kbs / EKS;
+  const i64 ebase = (i64)bl.x * m.N + rb;
+  const auto src = [&](int r) { const int p = bl.y + min(r, nt * 16 - 1), id = list[p]; return ACT ? (id >= 0 ? (i64)(id / TOPK) : (i64)0) : (i64)p; };
+  const u8 *xsrc[NX]; int xr[NX], xpart[NX]; bool xdo[NX];
+  UNROLL for (int j = 0; j < NX; j++) { const int idx = tid + 256 * j; xdo[j] = idx < 64 * XP; xr[j] = min(idx / XP, 63); xpart[j] = idx % XP; xsrc[j] = x + src(xr[j]) * m.K + xpart[j] * 16; }
+  const int sr = tid & 63, sk = tid >> 6; const bool sdo = tid < 64 * EKS; const float *xssrc = xsc + src(sr) * kbs + (sdo ? sk : 0);
+  const u8 *wsrc[NW]; int wr[NW], wk[NW];
+  UNROLL for (int j = 0; j < NW; j++) { const int idx = tid + 256 * j; wr[j] = idx / EKS; wk[j] = idx % EKS; wsrc[j] = m.w + (ebase + wr[j]) * m.stride + wk[j] * 16; }
+  const u8 *ssrc = m.sc + (ebase / 32 + wave) * kbs * 32 + lane;   // thread: scale byte `lane` of its wave's group of 32 rows
+  struct { uint4 x[NX], w[NW]; float xs; u8 s[EKS]; } pre;
+  const auto fetch = [&](int st) {
+    UNROLL for (int j = 0; j < NX; j++) if (xdo[j]) pre.x[j] = *(const uint4 *)(xsrc[j] + st * EKS * 32);
+    if (sdo) pre.xs = xssrc[st * EKS];
+    UNROLL for (int j = 0; j < NW; j++) pre.w[j] = *(const uint4 *)(wsrc[j] + (i64)st * EKS * 16);
+    UNROLL for (int k = 0; k < EKS; k++) pre.s[k] = ssrc[(st * EKS + k) * 32];
+  };
   const auto dec = [](const uint4 &q, int hi) { uint4 r; UNROLL for (int j = 0; j < 4; j++) ((u32 *)&r)[j] = e2m1_i8((((const u32 *)&q)[j] >> (4 * hi)) & 0x0f0f0f0fu); return r; };
-  fetch(cur, 0);
-  for (int g = 0; g < kbs; g++) {
-    if (g + 1 < kbs) fetch(nxt, g + 1);
-    const uint4 a0 = dec(cur.a, 0), a1 = dec(cur.a, 1), b0 = dec(cur.b, 0), b1 = dec(cur.b, 1);
-    f8 rs[2]; UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 8; l++) rs[i][l] = half_scale((((const u32 *)&cur.s)[2 * i + (l >> 2)] >> (8 * (l & 3))) & 0xff);
-    UNROLL for (int t = 0; t < TILES; t++) if (t < nt) {
-      acc[t][0] += to_f8(wmma(a1, cur.x[t][1], wmma(a0, cur.x[t][0], i32x8{}))) * (rs[0] * cur.xs[t]);
-      acc[t][1] += to_f8(wmma(b1, cur.x[t][1], wmma(b0, cur.x[t][0], i32x8{}))) * (rs[1] * cur.xs[t]);
+  const auto store = [&](int b) {
+    UNROLL for (int j = 0; j < NX; j++) if (xdo[j]) Xs[b][xr[j]][xpart[j]] = pre.x[j];
+    if (sdo) Xsc[b][sk][sr] = pre.xs;
+    UNROLL for (int j = 0; j < NW; j++) { Ws[b][wr[j]][wk[j] * 2] = dec(pre.w[j], 0); Ws[b][wr[j]][wk[j] * 2 + 1] = dec(pre.w[j], 1); }
+    UNROLL for (int k = 0; k < EKS; k++) Wsf[b][wave][k][lane] = half_scale(pre.s[k]);
+  };
+  f8 acc[TILES][2]; UNROLL for (int t = 0; t < TILES; t++) acc[t][0] = acc[t][1] = f8{};
+  fetch(0); store(0); __syncthreads();
+  for (int st = 0; st < stages; st++) {
+    const int b = st & 1; if (st + 1 < stages) fetch(st + 1);
+    UNROLL for (int k = 0; k < EKS; k++) {
+      uint4 a[2][2]; f8 rs[2];
+      UNROLL for (int i = 0; i < 2; i++) {
+        UNROLL for (int h = 0; h < 2; h++) a[i][h] = Ws[b][wave * 32 + 16 * i + sub][k * 2 + h];
+        const float4 r0 = *(const float4 *)&Wsf[b][wave][k][par * 16 + 8 * i], r1 = *(const float4 *)&Wsf[b][wave][k][par * 16 + 8 * i + 4];
+        rs[i] = f8{r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+      }
+      UNROLL for (int t = 0; t < TILES; t++) if (t < nt) {
+        const uint4 x0 = Xs[b][t * 16 + sub][k * 2], x1 = Xs[b][t * 16 + sub][k * 2 + 1]; const float xs = Xsc[b][k][t * 16 + sub];
+        acc[t][0] += to_f8(wmma(a[0][1], x1, wmma(a[0][0], x0, i32x8{}))) * (rs[0] * xs);
+        acc[t][1] += to_f8(wmma(a[1][1], x1, wmma(a[1][0], x0, i32x8{}))) * (rs[1] * xs);
+      }
     }
-    __builtin_amdgcn_sched_barrier(0); cur = nxt;
+    if (st + 1 < stages) store(b ^ 1);
+    __syncthreads();
   }
   UNROLL for (int t = 0; t < TILES; t++) if (t < nt) {
+    const int pos = bl.y + t * 16 + sub, pid = list[pos];
     if (ACT) {
       float top = 0.f; UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 8; l++) { acc[t][i][l] = clamp_relu2(acc[t][i][l]); top = fmaxf(top, acc[t][i][l]); }
       top = fmaxf(top, __shfl_xor(top, 16)); const float inv = top > 0.f ? 127.f / top : 0.f; u32 p[4] = {0, 0, 0, 0}; UNROLL for (int l = 0; l < 16; l++) p[l >> 2] |= (u32)(acc[t][l >> 3][l & 7] * inv + .5f) << (8 * (l & 3));
-      *(uint4 *)((u8 *)out + (i64)pos[t] * m.N + row0 + par * 16) = uint4{p[0], p[1], p[2], p[3]}; if (par == 0) outs[(i64)pos[t] * (m.N / 32) + row0 / 32] = top / 127.f;
-    } else if (pid[t] >= 0) UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 8; l++) ((float *)out)[(i64)pid[t] * m.N + row0 + 16 * i + 2 * l + par] = acc[t][i][l];
+      *(uint4 *)((u8 *)out + (i64)pos * m.N + row0 + par * 16) = uint4{p[0], p[1], p[2], p[3]}; if (par == 0) outs[(i64)pos * (m.N / 32) + row0 / 32] = top / 127.f;
+    } else if (pid >= 0) UNROLL for (int i = 0; i < 2; i++) UNROLL for (int l = 0; l < 8; l++) ((float *)out)[(i64)pid * m.N + row0 + 16 * i + 2 * l + par] = acc[t][i][l];
   }
 }
 

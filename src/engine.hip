@@ -248,7 +248,7 @@ struct Engine::Impl {
       const int places = pairs + NE * 15, nb = std::min(NE + pairs / (16 * TILES), pairs); Check(hipMemsetAsync(gcount, 0, NE * 4, q), "memset"); Check(hipMemsetAsync(glist, 0xff, places * 4, q), "memset");
       k_group_count<<<(pairs + 255) / 256, 256, 0, q>>>(ids, pairs, gcount); k_group_plan<<<1, 32, 0, q>>>(gcount, gstart, gblocks, gn); k_group_place<<<(pairs + 255) / 256, 256, 0, q>>>(ids, pairs, gstart, glist);
       k_quant<1><<<T, 256, 0, q>>>(lat, GN, LAT, qx, qs, 1, 0, EPS); Mark("experts group");
-      k_expert_tiles<1><<<dim3(EH / 128, nb), 128, 0, q>>>(qx, qs, glist, gblocks, gn, m.e1, h8, hs); Mark("experts 1"); k_expert_tiles<0><<<dim3(LAT / 128, nb), 128, 0, q>>>(h8, hs, glist, gblocks, gn, m.e2, y, nullptr); Mark("experts 2");
+      k_expert_tiles<1><<<dim3(EH / EBM, nb), 256, 0, q>>>(qx, qs, glist, gblocks, gn, m.e1, h8, hs); Mark("experts 1"); k_expert_tiles<0><<<dim3(LAT / EBM, nb), 256, 0, q>>>(h8, hs, glist, gblocks, gn, m.e2, y, nullptr); Mark("experts 2");
     }
     k_expert_sum<<<dim3(LAT / 256, T), 256, 0, q>>>(y, wt, r); Mat<1, 1, 0>(m.up, r, LAT, U0, D, false, T); Mark("experts out");
     Mat<0, 0, 1>(m.w1, F, D, W, EH, false, T); Mat<0, 0, 0>(m.w2, W, EH, U1, D, false, T); Mark("shared experts");

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 (2026-12-17)
+
+- **Faster prefill, MoE experts:** the routed experts' GEMMs for prompt passes now run 256 rows per block of 8 waves and share the pairs' activations through LDS, double buffered. Each block decodes its FP4 weights to int8 once into LDS, and keeps the scales there as floats, instead of each half-wave decoding the same weights. The down projection went from 17.3 to 7.7 ms per 2,048-token pass, and the up projection from 10.0 to 8.2 ms.
+- **Gated DeltaProduct scan:** it loads all of a batch's inputs before using any, carries the convolution's last inputs in registers, keeps the gates in LDS and batches 8 tokens instead of 4. The scan is about 10% faster.
+- Prompts are read 20-29% faster than 0.1.3 at 1,024-12,000 tokens (for example 1,092 instead of 909 tokens/s at 12,000). Every output is bit for bit as before, and decode is unchanged.
+
 ## 0.1.3 (2026-12-17)
 
 - **Faster prefill:** the int8 GEMM that prompt passes use (more than 4 tokens) now stages weights and activations through LDS in 128 x 128 tiles, double buffered, instead of each wave reading its own from memory. On the largest matrix (18,528 x 3,072) it went from 9.8 to 22.6 TOPS. Prompts are read 33-37% faster at 1,024-12,000 tokens (for example 914 instead of 675 tokens/s at 1,024). The arithmetic is the same, in the same order, so every output is bit for bit as before.
